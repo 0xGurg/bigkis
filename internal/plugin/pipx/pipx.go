@@ -4,7 +4,6 @@ package pipx
 import (
 	"encoding/json"
 	"fmt"
-	"strings"
 
 	"github.com/0xGurg/bigkis/internal/config"
 	"github.com/0xGurg/bigkis/internal/plan"
@@ -181,17 +180,6 @@ func dedupAndIgnore(items, ignored []string) []string {
 		}
 		seen[x] = struct{}{}
 		out = append(out, x)
-	}
-	return out
-}
-
-func splitLines(s string) []string {
-	var out []string
-	for _, line := range strings.Split(s, "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			out = append(out, line)
-		}
 	}
 	return out
 }

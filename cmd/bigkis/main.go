@@ -209,7 +209,7 @@ func importCommand() *cli.Command {
 			&cli.StringFlag{Name: "node-manager", Value: "npm", Usage: "value to write for [settings].node_manager"},
 			&cli.BoolFlag{Name: "interactive", Aliases: []string{"i"}, Usage: "interactive package picker (requires TTY)"},
 		},
-		Action: func(c *cli.Context) error {
+		Action: func(c *cli.Context) (err error) {
 			opts := importer.Options{
 				Only:        splitCSV(c.StringSlice("only")),
 				AURHelper:   c.String("aur-helper"),
@@ -223,7 +223,11 @@ func importCommand() *cli.Command {
 				if err != nil {
 					return err
 				}
-				defer f.Close()
+				defer func() {
+					if closeErr := f.Close(); err == nil && closeErr != nil {
+						err = closeErr
+					}
+				}()
 				out = f
 			}
 

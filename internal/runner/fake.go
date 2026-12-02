@@ -31,7 +31,7 @@ func NewFake() *Fake {
 			Stderr: io.Discard,
 		},
 	}
-	f.Runner.Hook = func(spec Spec) (string, string, int, error) {
+	f.Hook = func(spec Spec) (string, string, int, error) {
 		f.Calls = append(f.Calls, FakeCall{
 			Name: spec.Name,
 			Args: append([]string(nil), spec.Args...),

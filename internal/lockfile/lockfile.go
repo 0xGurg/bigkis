@@ -216,9 +216,13 @@ func hasCommand(name string) bool {
 // in double quotes; bare keys are emitted as-is.
 func quote(name string) string {
 	for _, r := range name {
-		if !(r == '_' || r == '-' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')) {
+		if !isBareKeyRune(r) {
 			return fmt.Sprintf("%q", name)
 		}
 	}
 	return name
+}
+
+func isBareKeyRune(r rune) bool {
+	return r == '_' || r == '-' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
 }

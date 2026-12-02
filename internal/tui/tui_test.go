@@ -56,8 +56,14 @@ func TestIsTerminal_diskFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer os.Remove(f.Name())
-	defer f.Close()
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("close temp file: %v", err)
+		}
+		if err := os.Remove(f.Name()); err != nil {
+			t.Errorf("remove temp file: %v", err)
+		}
+	})
 
 	if isTerminal(f) {
 		t.Error("isTerminal(disk file) = true; want false")
@@ -69,8 +75,14 @@ func TestShouldUse_PipeSuppressesTUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
-	defer w.Close()
+	t.Cleanup(func() {
+		if err := r.Close(); err != nil {
+			t.Errorf("close pipe read end: %v", err)
+		}
+		if err := w.Close(); err != nil {
+			t.Errorf("close pipe write end: %v", err)
+		}
+	})
 
 	if v := ShouldUse(w, os.Stdin, false, false); v {
 		t.Error("ShouldUse should return false when stdout is a pipe")
@@ -83,7 +95,11 @@ func TestIsTerminal_devNull(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	t.Cleanup(func() {
+		if err := f.Close(); err != nil {
+			t.Errorf("close %s: %v", os.DevNull, err)
+		}
+	})
 
 	if isTerminal(f) {
 		t.Error("isTerminal(/dev/null) = true; want false")

@@ -149,13 +149,13 @@ type GoInstallSection struct {
 // HostOverlay is a section under `[hosts.<hostname>]` that, when the current
 // machine's hostname matches, is overlaid on top of the merged configuration.
 type HostOverlay struct {
-	Settings  Settings        `toml:"settings"`
-	Pacman    Pacman          `toml:"pacman"`
-	AUR       AUR             `toml:"aur"`
-	Flatpak   Flatpak         `toml:"flatpak"`
-	Node      Node            `toml:"node"`
-	Cargo     CargoSection    `toml:"cargo"`
-	Pipx      PipxSection     `toml:"pipx"`
+	Settings  Settings         `toml:"settings"`
+	Pacman    Pacman           `toml:"pacman"`
+	AUR       AUR              `toml:"aur"`
+	Flatpak   Flatpak          `toml:"flatpak"`
+	Node      Node             `toml:"node"`
+	Cargo     CargoSection     `toml:"cargo"`
+	Pipx      PipxSection      `toml:"pipx"`
 	GoInstall GoInstallSection `toml:"goinstall"`
 }
 

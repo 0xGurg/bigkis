@@ -82,7 +82,7 @@ func (u *UI) Info(format string, args ...any) {
 	if u.quiet {
 		return
 	}
-	fmt.Fprintf(u.out, "%s %s\n", u.paint(ansiBlue+ansiBold, "::"), fmt.Sprintf(format, args...))
+	_, _ = fmt.Fprintf(u.out, "%s %s\n", u.paint(ansiBlue+ansiBold, "::"), fmt.Sprintf(format, args...))
 }
 
 // Step prints a sub-step indented under an Info line.
@@ -90,7 +90,7 @@ func (u *UI) Step(format string, args ...any) {
 	if u.quiet {
 		return
 	}
-	fmt.Fprintf(u.out, "  %s %s\n", u.paint(ansiCyan, "->"), fmt.Sprintf(format, args...))
+	_, _ = fmt.Fprintf(u.out, "  %s %s\n", u.paint(ansiCyan, "->"), fmt.Sprintf(format, args...))
 }
 
 // Add highlights an addition in green.
@@ -98,7 +98,7 @@ func (u *UI) Add(format string, args ...any) {
 	if u.quiet {
 		return
 	}
-	fmt.Fprintf(u.out, "  %s %s\n", u.paint(ansiGreen, "+"), fmt.Sprintf(format, args...))
+	_, _ = fmt.Fprintf(u.out, "  %s %s\n", u.paint(ansiGreen, "+"), fmt.Sprintf(format, args...))
 }
 
 // Remove highlights a removal in red.
@@ -106,17 +106,17 @@ func (u *UI) Remove(format string, args ...any) {
 	if u.quiet {
 		return
 	}
-	fmt.Fprintf(u.out, "  %s %s\n", u.paint(ansiRed, "-"), fmt.Sprintf(format, args...))
+	_, _ = fmt.Fprintf(u.out, "  %s %s\n", u.paint(ansiRed, "-"), fmt.Sprintf(format, args...))
 }
 
 // Warn prints a yellow warning.
 func (u *UI) Warn(format string, args ...any) {
-	fmt.Fprintf(u.out, "%s %s\n", u.paint(ansiYellow+ansiBold, "warning:"), fmt.Sprintf(format, args...))
+	_, _ = fmt.Fprintf(u.out, "%s %s\n", u.paint(ansiYellow+ansiBold, "warning:"), fmt.Sprintf(format, args...))
 }
 
 // Errorf prints a red error.
 func (u *UI) Errorf(format string, args ...any) {
-	fmt.Fprintf(u.out, "%s %s\n", u.paint(ansiRed+ansiBold, "error:"), fmt.Sprintf(format, args...))
+	_, _ = fmt.Fprintf(u.out, "%s %s\n", u.paint(ansiRed+ansiBold, "error:"), fmt.Sprintf(format, args...))
 }
 
 // Dim prints a dimmed informational message.
@@ -124,7 +124,7 @@ func (u *UI) Dim(format string, args ...any) {
 	if u.quiet {
 		return
 	}
-	fmt.Fprintf(u.out, "%s\n", u.paint(ansiGrey, fmt.Sprintf(format, args...)))
+	_, _ = fmt.Fprintf(u.out, "%s\n", u.paint(ansiGrey, fmt.Sprintf(format, args...)))
 }
 
 // Confirm asks the user for yes/no confirmation. Returns true if user agrees.
@@ -133,7 +133,7 @@ func (u *UI) Confirm(prompt string) bool {
 	if u.yes {
 		return true
 	}
-	fmt.Fprintf(u.out, "%s [y/N] ", prompt)
+	_, _ = fmt.Fprintf(u.out, "%s [y/N] ", prompt)
 	r := bufio.NewReader(u.in)
 	line, err := r.ReadString('\n')
 	if err != nil {

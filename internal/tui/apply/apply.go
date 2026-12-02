@@ -175,14 +175,14 @@ type applyReviewModel struct {
 	height  int
 
 	// Phase 5: selective apply
-	selective     bool                    // true when --select is passed
-	opItems       []checkedOp             // current plugin's operations with checkboxes
-	opList        list.Model              // interactive operation list (replaces viewport when selective)
+	selective     bool                        // true when --select is passed
+	opItems       []checkedOp                 // current plugin's operations with checkboxes
+	opList        list.Model                  // interactive operation list (replaces viewport when selective)
 	opDelegate    components.CheckboxDelegate // shared delegate for opList
-	checkedOps    map[int]map[string]bool // per-plugin checked state by "kind:target"
-	focusRight    bool                    // false = left pane (plugin list), true = right pane (op list)
-	filteredPlans []PluginPlan            // filtered plans with only checked ops
-	statusMessage string                  // transient feedback shown for one frame
+	checkedOps    map[int]map[string]bool     // per-plugin checked state by "kind:target"
+	focusRight    bool                        // false = left pane (plugin list), true = right pane (op list)
+	filteredPlans []PluginPlan                // filtered plans with only checked ops
+	statusMessage string                      // transient feedback shown for one frame
 }
 
 // ──────────────────────────────────────────────

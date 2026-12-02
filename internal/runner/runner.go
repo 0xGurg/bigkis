@@ -61,19 +61,25 @@ type Result struct {
 // Run executes the spec.
 func (r *Runner) Run(spec Spec) (Result, error) {
 	if r.DryRun {
-		fmt.Fprintf(r.Stdout, "    [dry-run] %s\n", formatCmd(spec))
+		if _, err := fmt.Fprintf(r.Stdout, "    [dry-run] %s\n", formatCmd(spec)); err != nil {
+			return Result{}, fmt.Errorf("write dry-run output: %w", err)
+		}
 		return Result{}, nil
 	}
 
 	if r.Hook != nil {
 		out, errOut, code, err := r.Hook(spec)
+		res := Result{ExitCode: code, Stdout: out, Stderr: errOut}
 		if r.Stdout != nil && out != "" {
-			fmt.Fprint(r.Stdout, out)
+			if _, writeErr := fmt.Fprint(r.Stdout, out); writeErr != nil {
+				return res, fmt.Errorf("write command stdout: %w", writeErr)
+			}
 		}
 		if r.Stderr != nil && errOut != "" {
-			fmt.Fprint(r.Stderr, errOut)
+			if _, writeErr := fmt.Fprint(r.Stderr, errOut); writeErr != nil {
+				return res, fmt.Errorf("write command stderr: %w", writeErr)
+			}
 		}
-		res := Result{ExitCode: code, Stdout: out, Stderr: errOut}
 		if err != nil {
 			return res, fmt.Errorf("%s: %w", spec.Name, err)
 		}

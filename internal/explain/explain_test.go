@@ -1,6 +1,9 @@
 package explain
 
 import (
+	"os"
+	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -8,19 +11,55 @@ import (
 	"github.com/0xGurg/bigkis/internal/state"
 )
 
-// These tests focus on the pure-logic aspects of explain: declared/managed
-// detection and status derivation. They never call out to the system, so the
-// installed-side stays empty.
+// Most tests focus on pure-logic aspects of explain; a fake pacman executable
+// also exercises the real pacman install probe.
 
 func TestInspect_DeclaredOnly(t *testing.T) {
-	cfg := &config.Config{Pacman: config.Pacman{Packages: []string{"git"}}}
-	r := Inspect("git", cfg, &state.State{})
+	const pkg = "bigkis-test-package-not-installed"
+	cfg := &config.Config{Pacman: config.Pacman{Packages: []string{pkg}}}
+	r := Inspect(pkg, cfg, &state.State{})
 	if len(r.Declared) != 1 || r.Declared[0].Plugin != "pacman" {
 		t.Errorf("expected declared in pacman, got %v", r.Declared)
 	}
 	if !strings.Contains(r.StatusLine, "drift") {
 		// Declared but not installed -> drift.
 		t.Errorf("status = %q, want drift", r.StatusLine)
+	}
+}
+
+func TestInspect_InstalledPacmanPackageIsInSync(t *testing.T) {
+	dir := t.TempDir()
+	pacman := filepath.Join(dir, "pacman")
+	script := `#!/bin/sh
+case "$1 $2" in
+  '-Qi qt6-svg')
+    printf 'Name : qt6-svg\nVersion : 6.8.0-1\n'
+    ;;
+  '-Qm qt6-svg') exit 1 ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(pacman, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	const pkg = "qt6-svg"
+	cfg := &config.Config{Pacman: config.Pacman{Packages: []string{pkg}}}
+	st := &state.State{}
+	if err := st.Set("pacman", []string{pkg}); err != nil {
+		t.Fatal(err)
+	}
+
+	got := Inspect(pkg, cfg, st)
+	if got.StatusLine != "in sync" {
+		t.Fatalf("status = %q, want in sync", got.StatusLine)
+	}
+	if len(got.Installed) != 1 || got.Installed[0].Plugin != "pacman" {
+		t.Fatalf("installed = %+v, want one pacman install", got.Installed)
+	}
+	if !reflect.DeepEqual(got.Managed, []string{"pacman"}) {
+		t.Fatalf("managed = %v, want [pacman]", got.Managed)
 	}
 }
 
@@ -51,12 +90,13 @@ func TestInspect_NodePackageOverride(t *testing.T) {
 }
 
 func TestInspect_ManagedPreviouslyButNoLongerDeclared(t *testing.T) {
+	const pkg = "bigkis-test-package-not-installed"
 	st := &state.State{}
-	if err := st.Set("pacman", []string{"git"}); err != nil {
+	if err := st.Set("pacman", []string{pkg}); err != nil {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{}
-	r := Inspect("git", cfg, st)
+	r := Inspect(pkg, cfg, st)
 	if len(r.Managed) == 0 {
 		t.Errorf("expected managed entry, got %v", r.Managed)
 	}
