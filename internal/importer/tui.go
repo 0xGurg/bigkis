@@ -70,11 +70,11 @@ type pickerItem struct {
 	checked bool
 }
 
-func (i pickerItem) FilterValue() string { return i.name }
-func (i pickerItem) Title() string       { return i.name }
-func (i pickerItem) Description() string { return "" }
-func (i pickerItem) IsChecked() bool     { return i.checked }
-func (i pickerItem) Prefix() string      { return "" }
+func (i pickerItem) FilterValue() string         { return i.name }
+func (i pickerItem) Title() string               { return i.name }
+func (i pickerItem) Description() string         { return "" }
+func (i pickerItem) IsChecked() bool             { return i.checked }
+func (i pickerItem) Prefix() string              { return "" }
 func (i pickerItem) PrefixStyle() lipgloss.Style { return lipgloss.Style{} }
 
 // nodeKey returns the composite key for node package selection, mirroring

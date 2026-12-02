@@ -316,7 +316,7 @@ func TestApply_RemovesBeforeInstalling(t *testing.T) {
 		t.Fatalf("Apply: %v", err)
 	}
 	// Calls: 1) remove quickshell (-Rns), 2) install quickshell-git (-S).
-	var removeIdx, installIdx int = -1, -1
+	removeIdx, installIdx := -1, -1
 	for i, c := range applyF.Calls {
 		if c.Name == "yay" && len(c.Args) > 0 && c.Args[0] == "-Rns" {
 			removeIdx = i
@@ -428,7 +428,7 @@ func TestApply_RemovesUnmanagedConflictingPackage(t *testing.T) {
 
 	// Should have: 1) yay -S (fails), 2) pacman -Rns quickshell,
 	// 3) yay -S (retry succeeds).
-	var conflictRemoveIdx, installIdx int = -1, -1
+	conflictRemoveIdx, installIdx := -1, -1
 	installCalls := 0
 	for i, c := range applyF.Calls {
 		if c.Name == "pacman" && len(c.Args) > 0 && c.Args[0] == "-Rns" {

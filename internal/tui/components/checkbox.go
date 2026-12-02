@@ -58,5 +58,5 @@ func (d CheckboxDelegate) Render(w io.Writer, m list.Model, index int, item list
 	}
 
 	label := ci.FilterValue()
-	fmt.Fprintf(w, "%s%s%s%s", cursor, check, prefix, label)
+	_, _ = fmt.Fprintf(w, "%s%s%s%s", cursor, check, prefix, label)
 }

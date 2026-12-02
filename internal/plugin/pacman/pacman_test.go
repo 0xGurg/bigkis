@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
 	"github.com/0xGurg/bigkis/internal/config"
+	"github.com/0xGurg/bigkis/internal/explain"
 	"github.com/0xGurg/bigkis/internal/plugin"
 	"github.com/0xGurg/bigkis/internal/runner"
 	"github.com/0xGurg/bigkis/internal/state"
@@ -365,7 +368,7 @@ func TestApply_DemotesBeforeInstalling(t *testing.T) {
 	}
 
 	// Find the -D --asdeps and -S calls and verify order.
-	var demoteIdx, installIdx int = -1, -1
+	demoteIdx, installIdx := -1, -1
 	for i, c := range applyF.Calls {
 		if len(c.Args) > 0 && c.Args[0] == "-D" {
 			demoteIdx = i
@@ -470,6 +473,138 @@ func TestApply_DoesNotPromoteDependencyOnlyPackages(t *testing.T) {
 	}
 	if len(applyF.Calls) != 0 {
 		t.Fatalf("expected no pacman calls, got %+v", applyF.Calls)
+	}
+}
+
+func TestDependencyInstalledDeclarationConvergesAcrossApplies(t *testing.T) {
+	fakeBin := t.TempDir()
+	fakePacman := filepath.Join(fakeBin, "pacman")
+	if err := os.WriteFile(fakePacman, []byte(`#!/bin/sh
+case "$1 $2" in
+  '-Qi qt6-svg') printf 'Name : qt6-svg\nVersion : 6.8.0-1\n' ;;
+  '-Qm qt6-svg') exit 1 ;;
+  *) exit 2 ;;
+esac
+`), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", fakeBin)
+
+	gitInstalled := false
+	probe := runner.NewFake()
+	probe.Respond = func(name string, args []string) (string, string, int, error) {
+		if name == "pacman" && len(args) == 1 {
+			switch args[0] {
+			case "-Qqen":
+				if gitInstalled {
+					return "git\n", "", 0, nil
+				}
+				return "", "", 0, nil
+			case "-Qq":
+				installed := "qt6-svg\n"
+				if gitInstalled {
+					installed += "git\n"
+				}
+				return installed, "", 0, nil
+			}
+		}
+		return "", "", 0, nil
+	}
+
+	p := New()
+	p.SetRunner(probe.Runner)
+	cfg := &config.Config{
+		Pacman: config.Pacman{Packages: []string{"qt6-svg", "git"}},
+	}
+	st := &state.State{}
+	if got := explain.Inspect("qt6-svg", cfg, st).StatusLine; got != "in sync" {
+		t.Fatalf("explain before first apply = %q, want in sync for installed dependency", got)
+	}
+
+	for apply := 1; apply <= 2; apply++ {
+		report, err := p.Plan(cfg, st)
+		if err != nil {
+			t.Fatalf("Plan before apply #%d: %v", apply, err)
+		}
+		if got := p.DependencyInstalled(); !reflect.DeepEqual(got, []string{"qt6-svg"}) {
+			t.Fatalf("dependency-installed packages before apply #%d = %v, want [qt6-svg]", apply, got)
+		}
+		if apply == 1 {
+			if len(report.Operations) != 1 || report.Operations[0].Kind != plugin.OpAdd || report.Operations[0].Target != "git" {
+				t.Fatalf("first plan = %+v, want only add git", report.Operations)
+			}
+		} else if len(report.Operations) != 0 {
+			t.Fatalf("status after first apply reported drift: %+v", report.Operations)
+		}
+
+		applyRunner := runner.NewFake()
+		applyRunner.Respond = func(name string, args []string) (string, string, int, error) {
+			if name == "pacman" && len(args) == 4 && args[0] == "-S" && args[3] == "git" {
+				gitInstalled = true
+			}
+			return "", "", 0, nil
+		}
+		if err := p.Apply(cfg, st, report, applyRunner.Runner, silentUI()); err != nil {
+			t.Fatalf("Apply #%d: %v", apply, err)
+		}
+		if apply == 1 {
+			if len(applyRunner.Calls) != 1 || !reflect.DeepEqual(applyRunner.Calls[0].Args, []string{"-S", "--needed", "--noconfirm", "git"}) {
+				t.Fatalf("first apply calls = %+v, want pacman -S --needed --noconfirm git", applyRunner.Calls)
+			}
+		} else if len(applyRunner.Calls) != 0 {
+			t.Fatalf("second apply issued pacman commands: %+v", applyRunner.Calls)
+		}
+		if err := p.PersistState(cfg, st); err != nil {
+			t.Fatalf("PersistState #%d: %v", apply, err)
+		}
+		var persisted []string
+		if found, err := st.Get("pacman", &persisted); err != nil || !found {
+			t.Fatalf("state after apply #%d: found=%t err=%v", apply, found, err)
+		}
+		if !reflect.DeepEqual(persisted, []string{"qt6-svg", "git"}) {
+			t.Fatalf("persisted packages after apply #%d = %v", apply, persisted)
+		}
+		if apply == 1 {
+			explained := explain.Inspect("qt6-svg", cfg, st)
+			if explained.StatusLine != "in sync" {
+				t.Fatalf("explain after first apply = %q, want in sync", explained.StatusLine)
+			}
+		}
+	}
+
+	report, err := p.Plan(cfg, st)
+	if err != nil {
+		t.Fatalf("status after two applies: %v", err)
+	}
+	if len(report.Operations) != 0 {
+		t.Fatalf("status after two applies reported drift: %+v", report.Operations)
+	}
+	explained := explain.Inspect("qt6-svg", cfg, st)
+	if explained.StatusLine != "in sync" {
+		t.Fatalf("explain after two applies = %q, want in sync", explained.StatusLine)
+	}
+}
+
+func TestPlan_InstalledProbeFailureReturnsError(t *testing.T) {
+	stubLookPath(t)
+	f := runner.NewFake()
+	f.Respond = func(name string, args []string) (string, string, int, error) {
+		if name == "pacman" && len(args) == 1 {
+			switch args[0] {
+			case "-Qqen":
+				return "", "", 0, nil
+			case "-Qq":
+				return "", "database unavailable", 1, errors.New("exit status 1")
+			}
+		}
+		return "", "", 0, nil
+	}
+
+	p := New()
+	p.SetRunner(f.Runner)
+	_, err := p.Plan(&config.Config{Pacman: config.Pacman{Packages: []string{"qt6-svg"}}}, &state.State{})
+	if err == nil || !strings.Contains(err.Error(), "probe installed pacman packages") {
+		t.Fatalf("Plan error = %v, want installed-probe context", err)
 	}
 }
 

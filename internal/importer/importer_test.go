@@ -91,7 +91,11 @@ func TestRun_CustomScalars(t *testing.T) {
 
 func TestWriteStringList_EmptyEmitsBrackets(t *testing.T) {
 	var buf bytes.Buffer
-	writeStringList(&buf, "packages", nil)
+	w := outputWriter{writer: &buf}
+	writeStringList(&w, "packages", nil)
+	if w.err != nil {
+		t.Fatalf("writeStringList: %v", w.err)
+	}
 	if got := strings.TrimSpace(buf.String()); got != "packages = []" {
 		t.Errorf("empty list = %q, want 'packages = []'", got)
 	}
@@ -99,7 +103,11 @@ func TestWriteStringList_EmptyEmitsBrackets(t *testing.T) {
 
 func TestWriteStringList_DedupsAndSorts(t *testing.T) {
 	var buf bytes.Buffer
-	writeStringList(&buf, "packages", []string{"git", "base", "git", "base"})
+	w := outputWriter{writer: &buf}
+	writeStringList(&w, "packages", []string{"git", "base", "git", "base"})
+	if w.err != nil {
+		t.Fatalf("writeStringList: %v", w.err)
+	}
 	got := buf.String()
 	if !strings.Contains(got, `"base"`) || !strings.Contains(got, `"git"`) {
 		t.Errorf("missing entries: %s", got)
@@ -256,8 +264,12 @@ func TestRun_And_RunSelected_ProduceIdenticalOutput(t *testing.T) {
 		Node:    nodePkgs,
 	}
 
-	Run(&buf1, opts)
-	RunSelected(&buf2, opts, sel)
+	if err := Run(&buf1, opts); err != nil {
+		t.Fatalf("Run: %v", err)
+	}
+	if err := RunSelected(&buf2, opts, sel); err != nil {
+		t.Fatalf("RunSelected: %v", err)
+	}
 
 	// If any scanner had an error, Run will include error comments in the
 	// output while RunSelected passes nil errors. Skip in that case so we
