@@ -89,7 +89,7 @@ func (i pickerItem) nodeKey() string {
 // newImportDelegate returns a CheckboxDelegate configured for the import picker.
 func newImportDelegate() components.CheckboxDelegate {
 	return components.CheckboxDelegate{
-		SelectedStyle:   tui.Theme.ActiveTab,
+		SelectedStyle:   tui.Theme.ActiveTab.Background(lipgloss.AdaptiveColor{Light: "#e8f0e5", Dark: "#26352b"}).Padding(0, 1),
 		UnselectedStyle: lipgloss.NewStyle(),
 		CheckedStyle:    tui.Theme.Add,
 	}
@@ -319,12 +319,18 @@ func (m *importPickerModel) View() string {
 
 	var b strings.Builder
 
+	b.WriteString(tui.Theme.Title.Render("Import packages"))
+	b.WriteString("\n")
+	b.WriteString(tui.Theme.Dim.Render(tui.Truncate("select what to add to your declaration", max(1, m.width))))
+	b.WriteString("\n\n")
+
 	// Tab bar
 	b.WriteString(m.tabView())
 	b.WriteString("\n\n")
 
 	// Active list
-	b.WriteString(m.activeListView())
+	b.WriteString(tui.Theme.Border.Width(max(12, m.width-2)).Render(
+		tui.Theme.PaneTitle.Render("Packages") + "\n" + m.activeListView()))
 	b.WriteString("\n")
 
 	// All-tabs-empty message (after tab bar)
@@ -332,10 +338,6 @@ func (m *importPickerModel) View() string {
 		b.WriteString(tui.Theme.Dim.Render("All tabs are empty — this system has no packages to import."))
 		b.WriteString("\n")
 	}
-
-	// Footer with counts
-	b.WriteString(m.countView())
-	b.WriteString("\n")
 
 	// Filter input (when active)
 	if m.filtering {
@@ -353,7 +355,7 @@ func (m *importPickerModel) View() string {
 		components.HelpBinding{Key: "tab", Desc: "next"},
 		components.HelpBinding{Key: "o", Desc: "write"},
 		components.HelpBinding{Key: "q", Desc: "quit"},
-	).View())
+	).ViewWidth(m.width))
 
 	return b.String()
 }
@@ -623,7 +625,12 @@ func (m *importPickerModel) setListItems(lst *list.Model, pkgs []string, isSelec
 
 // tabView renders the tab bar.
 func (m *importPickerModel) tabView() string {
-	return components.NewTabBar(m.tabs, m.active).View()
+	tabs := make([]string, len(m.tabs))
+	for i, tab := range m.tabs {
+		sel, total := m.tabCounts(tab)
+		tabs[i] = fmt.Sprintf("%s %d/%d", tab, sel, total)
+	}
+	return tui.Theme.PaneTitle.Render("Source") + "  " + components.NewTabBar(tabs, m.active).View()
 }
 
 // activeListView renders the list for the currently active tab.
@@ -631,9 +638,13 @@ func (m *importPickerModel) activeListView() string {
 	// Check for scan errors on the active tab
 	if err, ok := m.scanErrs[m.tabs[m.active]]; ok && err != nil {
 		if m.tabs[m.active] == "flatpak" && errors.Is(err, errFlatpakNotInstalled) {
-			return tui.Theme.Dim.Render("  flatpak not installed")
+			return tui.Theme.Border.Render(
+				tui.Theme.PaneTitle.Render("Flatpak unavailable") + "\n\n" +
+					tui.Theme.Dim.Render("flatpak is not installed on this system"))
 		}
-		return tui.Theme.Error.Render("error: " + err.Error())
+		return tui.Theme.Border.Render(
+			tui.Theme.Error.Render("Unable to scan "+m.tabs[m.active]) + "\n\n" +
+				tui.Theme.Dim.Render(tui.Truncate(err.Error(), max(20, m.width-8))))
 	}
 
 	lst := m.activeListPtr()
@@ -641,23 +652,11 @@ func (m *importPickerModel) activeListView() string {
 		return ""
 	}
 	if len(lst.VisibleItems()) == 0 {
-		return tui.Theme.Dim.Render("  (no packages)")
+		return tui.Theme.Border.Render(
+			tui.Theme.PaneTitle.Render("Nothing to import") + "\n\n" +
+				tui.Theme.Dim.Render("(no packages) — nothing was found in this source."))
 	}
 	return lst.View()
-}
-
-// countView renders the per-tab selection counts.
-func (m *importPickerModel) countView() string {
-	counts := make([]string, 0, len(m.tabs))
-	for _, tab := range m.tabs {
-		sel, total := m.tabCounts(tab)
-		style := tui.Theme.Dim
-		if tab == m.tabs[m.active] {
-			style = tui.Theme.ActiveTab
-		}
-		counts = append(counts, style.Render(fmt.Sprintf("%s %d/%d", tab, sel, total)))
-	}
-	return strings.Join(counts, "   ")
 }
 
 func (m *importPickerModel) tabCounts(tab string) (selected, total int) {
@@ -736,14 +735,8 @@ func (m *importPickerModel) updateActiveList(msg tea.Msg) tea.Cmd {
 }
 
 func (m *importPickerModel) resizeLists() {
-	listHeight := m.height - 8
-	if listHeight < 5 {
-		listHeight = 5
-	}
-	listWidth := m.width - 4
-	if listWidth < 40 {
-		listWidth = 40
-	}
+	listHeight := max(3, m.height-14)
+	listWidth := max(12, m.width-4)
 
 	for _, tab := range m.tabs {
 		var lst *list.Model

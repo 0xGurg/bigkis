@@ -27,7 +27,7 @@ func newTestBrowser(scripts []rollbackdata.Script) *rollbackBrowserModel {
 		scriptItems[i] = item
 		items[i] = item
 	}
-	l := list.New(items, list.NewDefaultDelegate(), 30, 20)
+	l := list.New(items, components.NewListDelegate(), 30, 20)
 	l.SetShowTitle(false)
 	l.SetShowStatusBar(true)
 	l.SetShowHelp(false)

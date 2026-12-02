@@ -35,26 +35,52 @@ func (h *HelpBar) SetBindings(bindings ...HelpBinding) {
 
 // View renders the help bar as a single line of key/description pairs.
 //
-// Example output:
-//
-//	[a] all  [n] none  [space] toggle  [q] quit
+// Example output:  a  all   n  none   space  toggle   q  quit
 func (h HelpBar) View() string {
+	return h.ViewWidth(0)
+}
+
+// ViewWidth renders a compact footer constrained to width columns. Keycaps
+// intentionally use brackets rather than bordered boxes: several bindings
+// must remain usable at 80 columns.
+func (h HelpBar) ViewWidth(width int) string {
 	if len(h.Bindings) == 0 {
 		return ""
 	}
 
-	keyStyle := tui.Theme.Highlight
+	keyStyle := lipgloss.NewStyle().
+		Foreground(tui.Theme.Cyan).Bold(true)
 	descStyle := tui.Theme.Dim
-	sep := "  "
+	sep := "   "
 
 	parts := make([]string, 0, len(h.Bindings))
 	for _, b := range h.Bindings {
-		part := fmt.Sprintf("[%s] %s",
-			keyStyle.Render(b.Key),
+		part := fmt.Sprintf("%s %s",
+			keyStyle.Render("["+b.Key+"]"),
 			descStyle.Render(b.Desc),
 		)
 		parts = append(parts, part)
 	}
 
-	return lipgloss.NewStyle().Padding(0, 1).Render(strings.Join(parts, sep))
+	if width > 0 {
+		var lines []string
+		line := ""
+		for _, part := range parts {
+			next := part
+			if line != "" {
+				next = line + sep + part
+			}
+			if line != "" && lipgloss.Width(next) > width {
+				lines = append(lines, line)
+				line = part
+			} else {
+				line = next
+			}
+		}
+		if line != "" {
+			lines = append(lines, line)
+		}
+		return strings.Join(lines, "\n")
+	}
+	return lipgloss.NewStyle().Render(strings.Join(parts, sep))
 }

@@ -128,7 +128,7 @@ type pluginPlanItem struct {
 func (p pluginPlanItem) FilterValue() string { return p.plan.Name }
 func (p pluginPlanItem) Title() string {
 	if p.plan.InSync && !p.plan.Upgrades.HasUpgrades() && len(p.plan.DependencyInstalled) == 0 {
-		return fmt.Sprintf("%-12s %s", p.plan.Name, tui.Theme.Add.Render("in sync"))
+		return fmt.Sprintf("%-10s %s", p.plan.Name, tui.Theme.Add.Render("in sync"))
 	}
 	var parts []string
 	if !p.plan.InSync {
@@ -140,7 +140,7 @@ func (p pluginPlanItem) Title() string {
 	if p.plan.Upgrades.HasUpgrades() {
 		parts = append(parts, fmt.Sprintf("%d upgrades", len(p.plan.Upgrades.Operations)))
 	}
-	return fmt.Sprintf("%-12s %s", p.plan.Name, tui.Theme.Warn.Render(strings.Join(parts, " · ")))
+	return fmt.Sprintf("%-10s %s", p.plan.Name, tui.Theme.Warn.Render(strings.Join(parts, " · ")))
 }
 func (p pluginPlanItem) Description() string { return "" }
 
@@ -201,7 +201,7 @@ func NewApplyReview(configPath string, plans []PluginPlan, dryRun bool, willUpgr
 	for i, p := range plans {
 		items[i] = pluginPlanItem{plan: p}
 	}
-	l := list.New(items, list.NewDefaultDelegate(), 30, 20)
+	l := list.New(items, components.NewListDelegate(), 30, 20)
 	l.SetShowTitle(false)
 	l.SetShowStatusBar(true)
 	l.SetShowHelp(false)
@@ -227,7 +227,7 @@ func NewApplyReview(configPath string, plans []PluginPlan, dryRun bool, willUpgr
 	if selective {
 		m.checkedOps = make(map[int]map[string]bool)
 		m.opDelegate = components.CheckboxDelegate{
-			SelectedStyle:   tui.Theme.Selected,
+			SelectedStyle:   tui.Theme.Selected.Background(lipgloss.AdaptiveColor{Light: "#e8f0e5", Dark: "#26352b"}).Padding(0, 1),
 			UnselectedStyle: lipgloss.NewStyle(),
 			CheckedStyle:    tui.Theme.Add,
 		}
@@ -405,7 +405,8 @@ func (m *applyReviewModel) View() string {
 	// Header
 	header := m.headerView()
 
-	// Split layout: left 30%, right 70%
+	// Stack panes at narrow widths; a cramped split is harder to scan than a
+	// short vertical review.
 	listWidth := m.width * 30 / 100
 	rightWidth := m.width - listWidth - 4
 
@@ -418,11 +419,19 @@ func (m *applyReviewModel) View() string {
 		rightView = m.viewport.View()
 	}
 
-	content := lipgloss.JoinHorizontal(
-		lipgloss.Top,
-		tui.Theme.Border.Width(listWidth).Render(listView),
-		tui.Theme.Border.Width(rightWidth).Render(rightView),
-	)
+	var content string
+	leftFrame, rightFrame := tui.Theme.FocusedBorder, tui.Theme.Border
+	if m.selective && m.focusRight {
+		leftFrame, rightFrame = tui.Theme.Border, tui.Theme.FocusedBorder
+	}
+	if tui.Narrow(m.width) {
+		content = leftFrame.Width(max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render("Plugins")+"\n"+listView) + "\n" +
+			rightFrame.Width(max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render(m.rightPaneTitle())+"\n"+rightView)
+	} else {
+		content = lipgloss.JoinHorizontal(lipgloss.Top,
+			leftFrame.Width(listWidth).Render(tui.Theme.PaneTitle.Render("Plugins")+"\n"+listView),
+			rightFrame.Width(rightWidth).Render(tui.Theme.PaneTitle.Render(m.rightPaneTitle())+"\n"+rightView))
+	}
 
 	// Footer
 	var footer string
@@ -433,7 +442,7 @@ func (m *applyReviewModel) View() string {
 			components.HelpBinding{Key: "tab", Desc: "switch"},
 			components.HelpBinding{Key: "enter", Desc: "proceed"},
 			components.HelpBinding{Key: "q", Desc: "abort"},
-		).View()
+		).ViewWidth(m.width)
 	} else {
 		footer = m.confirm.View()
 		if footer == "" {
@@ -441,7 +450,7 @@ func (m *applyReviewModel) View() string {
 				components.HelpBinding{Key: "y", Desc: "confirm"},
 				components.HelpBinding{Key: "q", Desc: "abort"},
 				components.HelpBinding{Key: "↑↓", Desc: "navigate"},
-			).View()
+			).ViewWidth(m.width)
 		}
 	}
 
@@ -471,11 +480,11 @@ func (m *applyReviewModel) headerView() string {
 	}
 
 	title := tui.Theme.Title.Render("Apply Review")
-	configInfo := tui.Theme.Dim.Render(fmt.Sprintf("config: %s", m.configPath))
+	configInfo := tui.Theme.Dim.Render(fmt.Sprintf("config: %s", tui.Truncate(m.configPath, max(20, m.width-24))))
 
 	var summary string
 	if m.dryRun {
-		summary = tui.Theme.Dim.Render("(dry-run — no changes will be applied)")
+		summary = tui.Theme.Chip.Render("dry-run — no changes will be applied")
 	} else {
 		var parts []string
 		if m.willUpgrade {
@@ -485,16 +494,30 @@ func (m *applyReviewModel) headerView() string {
 			parts = append(parts, fmt.Sprintf("%d upgrades available", totalUpgrades))
 		}
 		if totalChanges > 0 {
-			parts = append(parts, fmt.Sprintf("%d changes across %d plugins", totalChanges, changedPlugins))
+			pluginWord := "plugins"
+			if changedPlugins == 1 {
+				pluginWord = "plugin"
+			}
+			parts = append(parts, fmt.Sprintf("%d changes across %d %s", totalChanges, changedPlugins, pluginWord))
 		}
 		if len(parts) > 0 {
-			summary = tui.Theme.Warn.Render(strings.Join(parts, " · "))
+			summary = tui.Theme.Chip.Render(strings.Join(parts, " · "))
 		} else {
-			summary = tui.Theme.Add.Render("system matches declaration")
+			summary = tui.Theme.Chip.Render("system matches declaration")
 		}
 	}
+	if m.selective {
+		summary += " " + tui.Theme.Chip.Render("SELECTIVE")
+	}
 
-	return fmt.Sprintf("%s  %s\n%s", title, configInfo, summary)
+	return fmt.Sprintf("%s\n%s\n%s", title, configInfo, tui.Truncate(summary, max(1, m.width)))
+}
+
+func (m *applyReviewModel) rightPaneTitle() string {
+	if m.selective {
+		return "Operations"
+	}
+	return "Plan detail"
 }
 
 func (m *applyReviewModel) updateViewport(idx int) {
@@ -629,6 +652,21 @@ func (m *applyReviewModel) updateList(msg tea.Msg) tea.Cmd {
 }
 
 func (m *applyReviewModel) resizePanes() {
+	if tui.Narrow(m.width) {
+		w := max(12, m.width-4)
+		available := max(6, m.height-14)
+		h := available / 2
+		m.list.SetWidth(w)
+		m.list.SetHeight(h)
+		if m.selective {
+			m.opList.SetWidth(w)
+			m.opList.SetHeight(max(3, available-h))
+		} else {
+			m.viewport.Width = w
+			m.viewport.Height = max(3, available-h)
+		}
+		return
+	}
 	listWidth := m.width * 30 / 100
 	if listWidth < 10 {
 		listWidth = 10
@@ -637,10 +675,7 @@ func (m *applyReviewModel) resizePanes() {
 	if rightWidth < 10 {
 		rightWidth = 10
 	}
-	listHeight := m.height - 6
-	if listHeight < 5 {
-		listHeight = 5
-	}
+	listHeight := max(3, m.height-9)
 	m.list.SetWidth(listWidth)
 	m.list.SetHeight(listHeight)
 	if m.selective {

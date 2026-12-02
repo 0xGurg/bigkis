@@ -374,8 +374,8 @@ func TestStatusDashboard_UpgradeEntriesInViewport(t *testing.T) {
 	m := d.statusDashboardModel
 
 	vpContent := m.viewport.View()
-	if !strings.Contains(vpContent, "↑ upgrades") {
-		t.Errorf("viewport should contain '↑ upgrades'; got:\n%s", vpContent)
+	if !strings.Contains(vpContent, "Upgrades (1)") {
+		t.Errorf("viewport should contain 'Upgrades (1)'; got:\n%s", vpContent)
 	}
 	if !strings.Contains(vpContent, "firefox") {
 		t.Errorf("viewport should contain 'firefox'; got:\n%s", vpContent)
