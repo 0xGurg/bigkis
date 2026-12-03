@@ -141,6 +141,7 @@ func TestDiff_HasChanges(t *testing.T) {
 		{Diff{}, false},
 		{Diff{Add: []string{"x"}}, true},
 		{Diff{Remove: []string{"x"}}, true},
+		{Diff{Promote: []string{"x"}}, true},
 		{Diff{Keep: []string{"x"}}, false},
 	}
 	for i, c := range cases {

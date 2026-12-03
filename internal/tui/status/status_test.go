@@ -425,3 +425,19 @@ func TestPluginStatus_HasChanges(t *testing.T) {
 		t.Error("HasChanges should be false for unavailable plugin")
 	}
 }
+
+func TestStatusDashboard_PromoteEntriesInViewport(t *testing.T) {
+	plugins := []PluginStatus{
+		{Name: "pacman", Available: true, Report: plugin.Report{Operations: []plugin.Operation{
+			{Kind: plugin.OpPromote, Target: "go"},
+		}}},
+	}
+	d := NewStatusDashboard("/etc/bigkis/system.toml", plugins)
+	m := d.statusDashboardModel
+	m.width = 100
+	m.height = 30
+	v := m.viewport.View()
+	if !strings.Contains(v, "Promotes (1)") || !strings.Contains(v, "go") {
+		t.Fatalf("viewport should show promotion; got:\n%s", v)
+	}
+}

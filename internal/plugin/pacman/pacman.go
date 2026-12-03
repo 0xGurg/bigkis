@@ -14,8 +14,7 @@ import (
 )
 
 type Pacman struct {
-	cachedDiff                *plan.Diff
-	cachedDependencyInstalled []string // declared packages already installed as deps
+	cachedDiff *plan.Diff
 	// runner is consulted by Plan for probes; if nil, Plan creates a fresh
 	// runner.New(false). Tests use SetRunner to inject a Fake.
 	runner *runner.Runner
@@ -27,10 +26,6 @@ func New() *Pacman { return &Pacman{} }
 func (p *Pacman) SetRunner(r *runner.Runner) { p.runner = r }
 
 func (p *Pacman) Name() string { return config.PluginPacman }
-
-func (p *Pacman) DependencyInstalled() []string {
-	return append([]string(nil), p.cachedDependencyInstalled...)
-}
 
 func (p *Pacman) Available(cfg *config.Config) error {
 	if !runner.HasCommand("pacman") {
@@ -66,14 +61,17 @@ func (p *Pacman) Plan(cfg *config.Config, st *state.State) (plugin.Report, error
 	if err != nil {
 		return plugin.Report{}, fmt.Errorf("probe installed pacman packages: %w", err)
 	}
-	install, dependencyInstalled := splitInstallAndDependencyInstalled(d.Add, installed)
+	install, promote := splitInstallAndDependencyInstalled(d.Add, installed)
 	d.Add = install
+	d.Promote = promote
 	p.cachedDiff = &d
-	p.cachedDependencyInstalled = dependencyInstalled
 
 	rep := plugin.Report{Plugin: p.Name()}
 	for _, name := range install {
 		rep.Operations = append(rep.Operations, plugin.Operation{Kind: plugin.OpAdd, Target: name})
+	}
+	for _, name := range promote {
+		rep.Operations = append(rep.Operations, plugin.Operation{Kind: plugin.OpPromote, Target: name})
 	}
 	for _, name := range d.Remove {
 		rep.Operations = append(rep.Operations, plugin.Operation{Kind: plugin.OpRemove, Target: name})
@@ -142,9 +140,21 @@ func (p *Pacman) Apply(cfg *config.Config, st *state.State, report plugin.Report
 	if err := assertReportMatchesDiff(report, d); err != nil {
 		return fmt.Errorf("pacman: %w", err)
 	}
+	d = diffForReport(report, d)
 	if !d.HasChanges() {
 		u.Step("pacman: nothing to do")
 		return nil
+	}
+
+	// Promote declared dependency-installed packages before demoting or
+	// pruning anything. Otherwise a declared package that becomes orphaned by
+	// a removal in this same apply could be pruned before it is marked explicit.
+	if len(d.Promote) > 0 {
+		u.Step("pacman: marking %d declared package(s) as explicit", len(d.Promote))
+		args := append([]string{"-D", "--asexplicit"}, d.Promote...)
+		if _, err := r.Run(runner.Spec{Name: "pacman", Args: args, Sudo: true}); err != nil {
+			return fmt.Errorf("pacman -D --asexplicit: %w", err)
+		}
 	}
 
 	// Demote and prune before installing so that conflicting packages (e.g.
@@ -165,6 +175,7 @@ func (p *Pacman) Apply(cfg *config.Config, st *state.State, report plugin.Report
 			return fmt.Errorf("pacman -D --asdeps: %w", err)
 		}
 
+		protected := declaredSet(cfg)
 		mode := cfg.Settings.PruneOrphans
 		if mode == "" {
 			mode = config.PruneOrphansScoped
@@ -173,12 +184,12 @@ func (p *Pacman) Apply(cfg *config.Config, st *state.State, report plugin.Report
 		case config.PruneOrphansNone:
 		case config.PruneOrphansAll:
 			u.Step("pacman: pruning orphans (all)")
-			if err := pruneOrphans(r, nil); err != nil {
+			if err := pruneOrphansExcept(r, nil, protected); err != nil {
 				return err
 			}
 		default: // scoped
 			u.Step("pacman: pruning orphans (scoped to this apply)")
-			if err := pruneOrphans(r, preOrphans); err != nil {
+			if err := pruneOrphansExcept(r, preOrphans, protected); err != nil {
 				return err
 			}
 		}
@@ -207,6 +218,9 @@ func assertReportMatchesDiff(report plugin.Report, d plan.Diff) error {
 	for _, name := range d.Add {
 		cached[opKey(plugin.OpAdd, name)] = true
 	}
+	for _, name := range d.Promote {
+		cached[opKey(plugin.OpPromote, name)] = true
+	}
 	for _, name := range d.Remove {
 		cached[opKey(plugin.OpRemove, name)] = true
 	}
@@ -220,10 +234,39 @@ func assertReportMatchesDiff(report plugin.Report, d plan.Diff) error {
 	return nil
 }
 
+// diffForReport narrows a cached plan to the operations the user confirmed.
+// Selective apply can pass a subset of the planned operations.
+func diffForReport(report plugin.Report, d plan.Diff) plan.Diff {
+	keep := map[string]bool{}
+	for _, op := range report.Operations {
+		keep[opKey(op.Kind, op.Target)] = true
+	}
+	filter := func(items []string, kind plugin.OpKind) []string {
+		var out []string
+		for _, item := range items {
+			if keep[opKey(kind, item)] {
+				out = append(out, item)
+			}
+		}
+		return out
+	}
+	return plan.Diff{
+		Add:     filter(d.Add, plugin.OpAdd),
+		Remove:  filter(d.Remove, plugin.OpRemove),
+		Promote: filter(d.Promote, plugin.OpPromote),
+		Keep:    d.Keep,
+	}
+}
+
 func opKey(kind plugin.OpKind, target string) string {
 	prefix := "+"
-	if kind == plugin.OpRemove {
+	switch kind {
+	case plugin.OpRemove:
 		prefix = "-"
+	case plugin.OpPromote:
+		prefix = "="
+	case plugin.OpDemote:
+		prefix = "~"
 	}
 	return prefix + target
 }
@@ -283,6 +326,12 @@ func captureOrphans(r *runner.Runner) (map[string]struct{}, error) {
 // set are left alone (they were orphans before this apply). It loops because
 // removing an orphan may orphan more.
 func pruneOrphans(r *runner.Runner, preExisting map[string]struct{}) error {
+	return pruneOrphansExcept(r, preExisting, nil)
+}
+
+// pruneOrphansExcept also protects declared packages, which may look orphaned
+// while their explicit flag is still being reconciled.
+func pruneOrphansExcept(r *runner.Runner, preExisting, protected map[string]struct{}) error {
 	for {
 		current, err := captureOrphans(r)
 		if err != nil {
@@ -292,6 +341,11 @@ func pruneOrphans(r *runner.Runner, preExisting map[string]struct{}) error {
 		for name := range current {
 			if preExisting != nil {
 				if _, was := preExisting[name]; was {
+					continue
+				}
+			}
+			if protected != nil {
+				if _, declared := protected[name]; declared {
 					continue
 				}
 			}
@@ -316,6 +370,17 @@ func splitLines(s string) []string {
 		}
 	}
 	return out
+}
+
+func declaredSet(cfg *config.Config) map[string]struct{} {
+	set := map[string]struct{}{}
+	for _, name := range cfg.Pacman.Packages {
+		set[name] = struct{}{}
+	}
+	for _, name := range cfg.Pacman.Ignored {
+		set[name] = struct{}{}
+	}
+	return set
 }
 
 func dedupAndFilter(items, ignored []string) []string {

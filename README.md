@@ -9,7 +9,7 @@ suggests: package bundles.
 
 | Plugin  | Source                            | Notes                                            |
 | ------- | --------------------------------- | ------------------------------------------------ |
-| pacman  | Native Arch repositories          | `apply` syncs/repos (`-Syu`) before changes; install; demote-to-dep + orphan prune on removal |
+| pacman  | Native Arch repositories          | `apply` syncs/repos (`-Syu`) before changes; install; promote declared deps to explicit; demote-to-dep + orphan prune on removal |
 | aur     | AUR via `yay` or `paru`           | `apply` runs `-Sua` after pacman (AUR-only upgrades); wraps helper; no native makepkg     |
 | flatpak | flathub, system-wide and per-user | `apply` runs `flatpak update` for system + declared users; `--system` / `--user` installs        |
 | node    | global `npm` / `pnpm` / `yarn`    | `apply` upgrades globals per manager in use; per-package manager overrides                    |
@@ -54,7 +54,7 @@ bigkis import --interactive                    # tabbed package picker before wr
 bigkis rollback                                # split-pane browser to preview and run rollback scripts
 bigkis status                                  # dashboard with per-plugin change counts and operation detail
 bigkis apply                                   # plan review screen replacing the text confirmation prompt
-bigkis apply --select                          # plan review with per-operation checkboxes for selective apply
+bigkis apply --select                          # per-operation review for pacman changes
 ```
 
 > **Interactive mode** activates automatically when your terminal supports it

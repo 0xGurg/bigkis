@@ -104,7 +104,7 @@ func applyCommand() *cli.Command {
 			&cli.StringSliceFlag{Name: "skip", Usage: "skip these plugins (comma-separated)"},
 			&cli.BoolFlag{Name: "no-upgrade", Usage: "skip system package upgrades (only install/remove to match the declaration)"},
 			&cli.BoolFlag{Name: "verbose", Usage: "show command output and detailed progress"},
-			&cli.BoolFlag{Name: "select", Usage: "interactive review with per-operation checkboxes (TTY only)"},
+			&cli.BoolFlag{Name: "select", Usage: "per-operation review for pacman changes (TTY only)"},
 		},
 		Action: runApply,
 	}
@@ -553,8 +553,11 @@ func runStatusJSON(c *cli.Context) error {
 		}
 		for _, op := range report.Operations {
 			kind := "add"
-			if op.Kind == plugin.OpRemove {
+			switch op.Kind {
+			case plugin.OpRemove:
 				kind = "remove"
+			case plugin.OpPromote:
+				kind = "promote"
 			}
 			pj.Operations = append(pj.Operations, opJSON{Kind: kind, Target: op.Target, Detail: op.Detail})
 		}
@@ -664,10 +667,9 @@ func runApply(c *cli.Context) error {
 		var plans []applyreview.PluginPlan
 		for _, s := range plan.stages {
 			pp := applyreview.PluginPlan{
-				Name:                s.Plugin.Name(),
-				InSync:              false,
-				Report:              s.Report,
-				DependencyInstalled: dependencyInstalledFor(s.Plugin),
+				Name:   s.Plugin.Name(),
+				InSync: false,
+				Report: s.Report,
 			}
 			// Attach upgrade report for this plugin
 			for _, ur := range upgradeReports {
@@ -680,10 +682,9 @@ func runApply(c *cli.Context) error {
 		}
 		for _, p := range plan.insync {
 			pp := applyreview.PluginPlan{
-				Name:                p.Name(),
-				InSync:              true,
-				Report:              plugin.Report{},
-				DependencyInstalled: dependencyInstalledFor(p),
+				Name:   p.Name(),
+				InSync: true,
+				Report: plugin.Report{},
 			}
 			for _, ur := range upgradeReports {
 				if ur.Plugin == p.Name() {
@@ -694,6 +695,10 @@ func runApply(c *cli.Context) error {
 			plans = append(plans, pp)
 		}
 		selective := c.Bool("select")
+		if selective && hasNonPacmanStages(plan.stages) {
+			u.Warn("--select currently covers pacman operations only; applying all planned changes")
+			selective = false
+		}
 		model := applyreview.NewApplyReview(cfg.Path, plans, dryRun, !noUpgrade, selective)
 		program := tui.NewProgram(model)
 		if _, err := program.Run(); err != nil {
@@ -764,6 +769,15 @@ func canUseProgressTUI() bool {
 		return true
 	}
 	return exec.Command("sudo", "-n", "true").Run() == nil
+}
+
+func hasNonPacmanStages(stages []stage) bool {
+	for _, s := range stages {
+		if s.Plugin.Name() != config.PluginPacman {
+			return true
+		}
+	}
+	return false
 }
 
 // applyRun bundles everything needed to execute a confirmed plan. It is shared
@@ -961,18 +975,6 @@ type stage struct {
 	Report plugin.Report
 }
 
-type dependencyInstalledPlugin interface {
-	DependencyInstalled() []string
-}
-
-func dependencyInstalledFor(p plugin.Plugin) []string {
-	withDeps, ok := p.(dependencyInstalledPlugin)
-	if !ok {
-		return nil
-	}
-	return withDeps.DependencyInstalled()
-}
-
 // planResult is the structured outcome of planning every selected plugin.
 // Stages carry the plugins with pending changes; insync carries the plugins
 // that were available but already in sync (we still need their declared set
@@ -1152,8 +1154,11 @@ func runApplyJSON(c *cli.Context) error {
 		}
 		for _, op := range report.Operations {
 			kind := "add"
-			if op.Kind == plugin.OpRemove {
+			switch op.Kind {
+			case plugin.OpRemove:
 				kind = "remove"
+			case plugin.OpPromote:
+				kind = "promote"
 			}
 			pj.Operations = append(pj.Operations, opJSON{Kind: kind, Target: op.Target, Detail: op.Detail})
 		}
@@ -1374,6 +1379,8 @@ func printReport(u *ui.UI, r plugin.Report) {
 			u.Add("%s", label)
 		case plugin.OpRemove:
 			u.Remove("%s", label)
+		case plugin.OpPromote:
+			u.Step("%s (mark explicit)", label)
 		}
 	}
 }

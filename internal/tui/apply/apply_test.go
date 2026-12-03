@@ -491,13 +491,14 @@ func TestApplyReview_NonSelectiveUsesViewport(t *testing.T) {
 	}
 }
 
-func TestApplyReview_ShowsDependencyInstalledPackages(t *testing.T) {
+func TestApplyReview_ShowsPromotions(t *testing.T) {
 	plans := []PluginPlan{
 		{
-			Name:                "pacman",
-			InSync:              true,
-			Report:              plugin.Report{},
-			DependencyInstalled: []string{"qt6-svg"},
+			Name:   "pacman",
+			InSync: false,
+			Report: plugin.Report{Operations: []plugin.Operation{
+				{Kind: plugin.OpPromote, Target: "qt6-svg"},
+			}},
 		},
 	}
 	m := NewApplyReview("/etc/bigkis/system.toml", plans, false, false, false).applyReviewModel
@@ -505,21 +506,22 @@ func TestApplyReview_ShowsDependencyInstalledPackages(t *testing.T) {
 	m.height = 30
 
 	v := m.View()
-	if !strings.Contains(v, "already installed as dependency") {
-		t.Errorf("View() should explain dependency-installed packages; got:\n%s", v)
+	if !strings.Contains(v, "promotes") {
+		t.Errorf("View() should show a promotes group; got:\n%s", v)
 	}
 	if !strings.Contains(v, "qt6-svg") {
-		t.Errorf("View() should show dependency-installed package name; got:\n%s", v)
+		t.Errorf("View() should show promoted package name; got:\n%s", v)
 	}
 }
 
-func TestApplyReview_SelectiveShowsDependencyInstalledPackagesAsInfo(t *testing.T) {
+func TestApplyReview_SelectivePromotionsAreSelectable(t *testing.T) {
 	plans := []PluginPlan{
 		{
-			Name:                "pacman",
-			InSync:              true,
-			Report:              plugin.Report{},
-			DependencyInstalled: []string{"qt6-svg"},
+			Name:   "pacman",
+			InSync: false,
+			Report: plugin.Report{Operations: []plugin.Operation{
+				{Kind: plugin.OpPromote, Target: "qt6-svg"},
+			}},
 		},
 	}
 	m := NewApplyReview("/etc/bigkis/system.toml", plans, false, false, true).applyReviewModel
@@ -527,14 +529,11 @@ func TestApplyReview_SelectiveShowsDependencyInstalledPackagesAsInfo(t *testing.
 	m.height = 30
 
 	v := m.View()
-	if !strings.Contains(v, "already installed as dependency") {
-		t.Errorf("View() should explain dependency-installed packages; got:\n%s", v)
-	}
 	if !strings.Contains(v, "qt6-svg") {
-		t.Errorf("View() should show dependency-installed package name; got:\n%s", v)
+		t.Errorf("View() should show promoted package name; got:\n%s", v)
 	}
-	if strings.Contains(v, "[x]") {
-		t.Errorf("dependency-installed packages should not be selectable actions; got:\n%s", v)
+	if !strings.Contains(v, "[x] =") {
+		t.Errorf("promotion should be selectable with = prefix; got:\n%s", v)
 	}
 }
 

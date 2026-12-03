@@ -124,6 +124,8 @@ func TestDerive_AllBranches(t *testing.T) {
 	}{
 		{"ignored", Result{Ignored: []string{"pacman"}}, "ignored"},
 		{"in sync", Result{Declared: []Source{{Plugin: "pacman"}}, Installed: []Install{{Plugin: "pacman"}}}, "in sync"},
+		{"declared dependency", Result{Declared: []Source{{Plugin: "pacman"}}, Installed: []Install{{Plugin: "pacman", Detail: "native, installed as dependency"}}}, "dependency"},
+		{"declared flatpak with pacman dep", Result{Declared: []Source{{Plugin: "flatpak"}}, Installed: []Install{{Plugin: "flatpak", Detail: "system"}, {Plugin: "pacman", Detail: "native, installed as dependency"}}}, "in sync"},
 		{"drift declared", Result{Declared: []Source{{Plugin: "pacman"}}}, "declared but not installed"},
 		{"drift removed", Result{Managed: []string{"pacman"}, Installed: []Install{{Plugin: "pacman"}}}, "no longer declared"},
 		{"unmanaged", Result{Installed: []Install{{Plugin: "pacman"}}}, "unmanaged"},
@@ -164,5 +166,58 @@ func TestInspect_FlatpakUserPackagesAreDeclared(t *testing.T) {
 	}
 	if !strings.Contains(r.Declared[0].Where, "user_packages.alice") {
 		t.Errorf("Where = %q, want user_packages.alice scope", r.Declared[0].Where)
+	}
+}
+
+func TestInspect_DeclaredPacmanDependencyIsDrift(t *testing.T) {
+	dir := t.TempDir()
+	pacman := filepath.Join(dir, "pacman")
+	script := `#!/bin/sh
+case "$1 $2" in
+  '-Qi qt6-svg')
+    printf 'Name : qt6-svg\nVersion : 6.8.0-1\nInstall Reason : Installed as a dependency for another package\n'
+    ;;
+  '-Qm qt6-svg') exit 1 ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(pacman, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+
+	const pkg = "qt6-svg"
+	cfg := &config.Config{Pacman: config.Pacman{Packages: []string{pkg}}}
+	got := Inspect(pkg, cfg, &state.State{})
+	if got.StatusLine == "in sync" || !strings.Contains(got.StatusLine, "dependency") {
+		t.Fatalf("status = %q, want dependency drift", got.StatusLine)
+	}
+}
+
+func TestInspect_ForcesCLocaleForPacmanFields(t *testing.T) {
+	dir := t.TempDir()
+	pacman := filepath.Join(dir, "pacman")
+	script := `#!/bin/sh
+case "$1 $2" in
+  '-Qm qt6-svg') exit 1 ;;
+  '-Qi qt6-svg')
+    if [ "$LC_ALL" != "C" ]; then
+      printf 'Nom : qt6-svg\nVersion : 6.8.0-1\nRaison : Installé comme dépendance\n'
+    else
+      printf 'Name : qt6-svg\nVersion : 6.8.0-1\nInstall Reason : Installed as a dependency for another package\n'
+    fi
+    ;;
+  *) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(pacman, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir)
+	const pkg = "qt6-svg"
+	cfg := &config.Config{Pacman: config.Pacman{Packages: []string{pkg}}}
+	got := Inspect(pkg, cfg, &state.State{})
+	if !strings.Contains(got.StatusLine, "dependency") {
+		t.Fatalf("status = %q, want dependency drift", got.StatusLine)
 	}
 }

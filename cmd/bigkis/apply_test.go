@@ -675,3 +675,12 @@ func TestPersistInSyncWithEvents_EmitsSyncLifecycle(t *testing.T) {
 		t.Fatalf("phases = %q, %q", events[0].Phase, events[1].Phase)
 	}
 }
+
+func TestHasNonPacmanStages(t *testing.T) {
+	if hasNonPacmanStages([]stage{{Plugin: &fakePlugin{name: "pacman"}}}) {
+		t.Fatal("pacman-only stages should allow --select")
+	}
+	if !hasNonPacmanStages([]stage{{Plugin: &fakePlugin{name: "pacman"}}, {Plugin: &fakePlugin{name: "flatpak"}}}) {
+		t.Fatal("non-pacman stage should disable --select")
+	}
+}

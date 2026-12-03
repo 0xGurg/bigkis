@@ -4,6 +4,7 @@ package explain
 
 import (
 	"fmt"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -159,10 +160,13 @@ func probeInstalls(pkg string) []Install {
 	var out []Install
 	if hasCommand("pacman") {
 		// Detect both native and foreign packages with version info.
-		if v, ok := pacmanVersion(pkg); ok {
+		if v, reason, ok := pacmanInstall(pkg); ok {
 			detail := "native"
 			if isForeign(pkg) {
 				detail = "foreign (AUR or custom)"
+			}
+			if strings.Contains(reason, "dependency") {
+				detail += ", installed as dependency"
 			}
 			out = append(out, Install{Plugin: "pacman", Detail: detail, Version: v})
 		}
@@ -183,20 +187,27 @@ func probeInstalls(pkg string) []Install {
 	return out
 }
 
-func pacmanVersion(pkg string) (string, bool) {
-	out, err := exec.Command("pacman", "-Qi", pkg).Output()
+func pacmanInstall(pkg string) (version, reason string, ok bool) {
+	cmd := exec.Command("pacman", "-Qi", pkg)
+	// Labels are gettext-translated; force C so the field names are stable.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
+	out, err := cmd.Output()
 	if err != nil {
-		return "", false
+		return "", "", false
 	}
 	for _, line := range strings.Split(string(out), "\n") {
-		if strings.HasPrefix(line, "Version") {
-			parts := strings.SplitN(line, ":", 2)
-			if len(parts) == 2 {
-				return strings.TrimSpace(parts[1]), true
-			}
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		switch strings.TrimSpace(parts[0]) {
+		case "Version":
+			version = strings.TrimSpace(parts[1])
+		case "Install Reason":
+			reason = strings.TrimSpace(parts[1])
 		}
 	}
-	return "", true
+	return version, reason, true
 }
 
 func isForeign(pkg string) bool {
@@ -256,6 +267,9 @@ func derive(r Result) string {
 		// declared the pacman version but the system has the flatpak app,
 		// which is real drift the next apply needs to act on.
 		if pluginsOverlap(r.Declared, r.Installed) {
+			if dependencyInstalled(r.Declared, r.Installed) {
+				return "drift: installed as a dependency (next apply will mark explicit)"
+			}
 			return "in sync"
 		}
 		return "drift: declared via " + joinDeclared(r.Declared) + " but installed via " + joinInstalled(r.Installed)
@@ -269,6 +283,19 @@ func derive(r Result) string {
 		return "unknown (not declared, not installed, not in state)"
 	}
 	return "unknown"
+}
+
+func dependencyInstalled(decl []Source, ins []Install) bool {
+	declared := map[string]bool{}
+	for _, d := range decl {
+		declared[d.Plugin] = true
+	}
+	for _, i := range ins {
+		if declared[i.Plugin] && i.Plugin == "pacman" && strings.Contains(i.Detail, "installed as dependency") {
+			return true
+		}
+	}
+	return false
 }
 
 func pluginsOverlap(decl []Source, ins []Install) bool {
