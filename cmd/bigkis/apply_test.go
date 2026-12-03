@@ -15,6 +15,7 @@ import (
 	"github.com/0xGurg/bigkis/internal/plugin"
 	"github.com/0xGurg/bigkis/internal/runner"
 	"github.com/0xGurg/bigkis/internal/state"
+	"github.com/0xGurg/bigkis/internal/tui/progress"
 	"github.com/0xGurg/bigkis/internal/ui"
 )
 
@@ -525,5 +526,152 @@ func TestPersistInSync_RecordsOwnershipForFirstRunClean(t *testing.T) {
 	var node []string
 	if _, err := loaded.Get("node", &node); err != nil || len(node) != 1 {
 		t.Errorf("node = %v, err=%v", node, err)
+	}
+}
+
+func TestBuildProgressTasks_IncludesPhasesAndOperations(t *testing.T) {
+	plan := planResult{
+		overall: true,
+		stages: []stage{{
+			Plugin: &fakePlugin{name: "pacman"},
+			Report: plugin.Report{Operations: []plugin.Operation{
+				{Kind: plugin.OpAdd, Target: "git"},
+				{Kind: plugin.OpRemove, Target: "nano"},
+			}},
+		}},
+		insync: []plugin.Plugin{&fakePlugin{name: "node"}},
+	}
+	tasks := buildProgressTasks(plan, []plugin.Plugin{
+		&fakePlugin{name: "pacman"},
+		&fakePlugin{name: "aur"},
+	}, false)
+
+	want := []progress.Task{
+		{Name: "pacman", Phase: "upgrade"},
+		{Name: "aur", Phase: "upgrade"},
+		{Name: "pacman", Phase: "apply", Operations: 2},
+		{Name: "node", Phase: "sync"},
+	}
+	if len(tasks) != len(want) {
+		t.Fatalf("tasks = %+v, want %+v", tasks, want)
+	}
+	for i := range want {
+		if tasks[i] != want[i] {
+			t.Fatalf("task %d = %+v, want %+v", i, tasks[i], want[i])
+		}
+	}
+}
+
+func TestExecuteApply_EmitsPluginLifecycle(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	p := &fakePlugin{name: "pacman", stateValue: []string{"git"}}
+	run := applyRun{
+		cfg:        &config.Config{},
+		st:         &state.State{},
+		plan:       planResult{overall: true, stages: []stage{{Plugin: p, Report: plugin.Report{Plugin: "pacman"}}}},
+		statePath:  statePath,
+		noUpgrade:  true,
+		noRollback: true,
+		noLock:     true,
+		r:          runner.NewFake().Runner,
+		u:          ui.New(io.Discard, &bytes.Buffer{}, false, true),
+	}
+
+	var events []progress.Event
+	if err := executeApply(run, func(e progress.Event) { events = append(events, e) }); err != nil {
+		t.Fatalf("executeApply: %v", err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %+v, want start+done", events)
+	}
+	if events[0].Kind != progress.EventPluginStart || events[0].Plugin != "pacman" || events[0].Phase != "apply" {
+		t.Fatalf("start event = %+v", events[0])
+	}
+	if events[1].Kind != progress.EventPluginDone || events[1].Err != nil {
+		t.Fatalf("done event = %+v", events[1])
+	}
+}
+
+func TestExecuteApply_UpgradeFailureDoesNotFailSuccessfulApply(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "state.json")
+	boom := errors.New("upgrade boom")
+	applyPlugin := &fakePlugin{name: "pacman", stateValue: []string{"git"}}
+	run := applyRun{
+		cfg:            &config.Config{},
+		st:             &state.State{},
+		plan:           planResult{overall: true, stages: []stage{{Plugin: applyPlugin, Report: plugin.Report{Plugin: "pacman"}}}},
+		upgradePlugins: []plugin.Plugin{&fakePlugin{name: "aur", upgradeErr: boom}},
+		statePath:      statePath,
+		noRollback:     true,
+		noLock:         true,
+		r:              runner.NewFake().Runner,
+		u:              ui.New(io.Discard, &bytes.Buffer{}, false, true),
+	}
+
+	var events []progress.Event
+	if err := executeApply(run, func(e progress.Event) { events = append(events, e) }); err != nil {
+		t.Fatalf("upgrade failure should be best-effort, got %v", err)
+	}
+	var sawUpgradeErr bool
+	for _, e := range events {
+		if e.Kind == progress.EventPluginDone && e.Phase == "upgrade" && e.Err != nil {
+			sawUpgradeErr = true
+		}
+	}
+	if !sawUpgradeErr {
+		t.Fatalf("expected upgrade failure event, got %+v", events)
+	}
+}
+
+func TestProgressWriters_SeparateStepsFromOutput(t *testing.T) {
+	var steps []progress.Event
+	uiW := progressUIWriter{emit: func(e progress.Event) { steps = append(steps, e) }}
+	_, _ = uiW.Write([]byte(":: installing\n  -> pacman -S git\nwarning: slow\n"))
+	if len(steps) != 3 || steps[0].Text != "installing" || steps[1].Text != "pacman -S git" || steps[2].Text != "slow" {
+		t.Fatalf("step events = %+v", steps)
+	}
+	for _, e := range steps {
+		if e.Kind != progress.EventStep {
+			t.Fatalf("kind = %v, want EventStep", e.Kind)
+		}
+	}
+
+	var output []progress.Event
+	cmdW := progressCmdWriter{emit: func(e progress.Event) { output = append(output, e) }, kind: progress.EventOutput}
+	_, _ = cmdW.Write([]byte("line one\nline two\n"))
+	if len(output) != 2 || output[0].Kind != progress.EventOutput || output[0].Text != "line one" {
+		t.Fatalf("output events = %+v", output)
+	}
+}
+
+func TestBuildProgressTasks_NoUpgradeOmitsUpgradePhase(t *testing.T) {
+	plan := planResult{
+		overall: true,
+		stages:  []stage{{Plugin: &fakePlugin{name: "pacman"}, Report: plugin.Report{Plugin: "pacman"}}},
+		insync:  []plugin.Plugin{&fakePlugin{name: "node"}},
+	}
+	tasks := buildProgressTasks(plan, []plugin.Plugin{&fakePlugin{name: "pacman"}}, true)
+	if len(tasks) != 2 {
+		t.Fatalf("tasks = %+v, want apply+sync", tasks)
+	}
+	if tasks[0].Phase != "apply" || tasks[1].Phase != "sync" {
+		t.Fatalf("tasks = %+v", tasks)
+	}
+}
+
+func TestPersistInSyncWithEvents_EmitsSyncLifecycle(t *testing.T) {
+	plugins := []plugin.Plugin{&fakePlugin{name: "pacman", stateValue: []string{"git"}}}
+	var events []progress.Event
+	err := persistInSyncWithEvents(plugins, &config.Config{}, &state.State{}, "", ui.New(io.Discard, &bytes.Buffer{}, false, true), func(e progress.Event) {
+		events = append(events, e)
+	})
+	if err != nil {
+		t.Fatalf("persistInSyncWithEvents: %v", err)
+	}
+	if len(events) != 2 || events[0].Kind != progress.EventPluginStart || events[1].Kind != progress.EventPluginDone {
+		t.Fatalf("events = %+v", events)
+	}
+	if events[0].Phase != progress.PhaseSync || events[1].Phase != progress.PhaseSync {
+		t.Fatalf("phases = %q, %q", events[0].Phase, events[1].Phase)
 	}
 }

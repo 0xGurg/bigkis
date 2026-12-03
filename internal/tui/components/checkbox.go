@@ -7,6 +7,7 @@ import (
 	"github.com/charmbracelet/bubbles/list"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // CheckboxItem is a list.Item that supports checkbox rendering.
@@ -45,10 +46,11 @@ func (d CheckboxDelegate) Render(w io.Writer, m list.Model, index int, item list
 		check = d.CheckedStyle.Render("[x]")
 	}
 
-	// Selection cursor
+	// Selection cursor. The selected style is applied to the complete row below,
+	// not only to the cursor, so focus remains visible on quiet terminals.
 	cursor := "  "
 	if index == m.Index() {
-		cursor = d.SelectedStyle.Render("> ")
+		cursor = "› "
 	}
 
 	// Optional prefix (e.g. + / - / ↑)
@@ -57,6 +59,12 @@ func (d CheckboxDelegate) Render(w io.Writer, m list.Model, index int, item list
 		prefix = ci.PrefixStyle().Render(p) + " "
 	}
 
-	label := ci.FilterValue()
-	_, _ = fmt.Fprintf(w, "%s%s%s%s", cursor, check, prefix, label)
+	label := ansi.Truncate(ci.FilterValue(), max(1, m.Width()-8), "...")
+	row := fmt.Sprintf("%s%s %s%s", cursor, check, prefix, label)
+	rowStyle := d.UnselectedStyle.Width(max(1, m.Width()))
+	if index == m.Index() {
+		rowStyle = d.SelectedStyle.Width(max(1, m.Width()))
+	}
+	row = rowStyle.Render(row)
+	_, _ = fmt.Fprint(w, row)
 }

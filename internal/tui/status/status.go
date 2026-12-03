@@ -67,9 +67,9 @@ func (p pluginItem) Title() string {
 	// Right-aligned name then badge
 	switch {
 	case !p.status.Available:
-		return fmt.Sprintf("%-12s %s", p.status.Name, tui.Theme.Error.Render("unavailable"))
+		return fmt.Sprintf("%-10s %s", p.status.Name, tui.Theme.Error.Render("unavailable"))
 	case !p.status.HasChanges() && !p.status.HasUpgrades():
-		return fmt.Sprintf("%-12s %s", p.status.Name, tui.Theme.Add.Render("in sync"))
+		return fmt.Sprintf("%-10s %s", p.status.Name, tui.Theme.Add.Render("in sync"))
 	default:
 		var parts []string
 		if p.status.HasChanges() {
@@ -78,7 +78,7 @@ func (p pluginItem) Title() string {
 		if p.status.HasUpgrades() {
 			parts = append(parts, fmt.Sprintf("%d upgrades", len(p.status.Upgrades.Operations)))
 		}
-		return fmt.Sprintf("%-12s %s", p.status.Name, tui.Theme.Warn.Render(strings.Join(parts, " · ")))
+		return fmt.Sprintf("%-10s %s", p.status.Name, tui.Theme.Warn.Render(strings.Join(parts, " · ")))
 	}
 }
 func (p pluginItem) Description() string {
@@ -118,7 +118,7 @@ func NewStatusDashboard(configPath string, statuses []PluginStatus) *StatusDashb
 	for i, s := range statuses {
 		items[i] = pluginItem{status: s}
 	}
-	l := list.New(items, list.NewDefaultDelegate(), 30, 20)
+	l := list.New(items, components.NewListDelegate(), 30, 20)
 	l.SetShowTitle(false)
 	l.SetShowStatusBar(true)
 	l.SetShowHelp(false)
@@ -203,18 +203,22 @@ func (m *statusDashboardModel) View() string {
 	// Status bar at top
 	statusBar := m.statusBarView()
 
-	// Split layout: left 30%, right 70%
+	// Stack panes when a split would make either side unreadable.
 	listWidth := m.width * 30 / 100
 	rightWidth := m.width - listWidth - 4
 
 	listView := m.list.View()
 	viewportView := m.viewport.View()
 
-	content := lipgloss.JoinHorizontal(
-		lipgloss.Top,
-		tui.Theme.Border.Width(listWidth).Render(listView),
-		tui.Theme.Border.Width(rightWidth).Render(viewportView),
-	)
+	var content string
+	if tui.Narrow(m.width) {
+		content = tui.Theme.Border.Width(max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render("Plugins")+"\n"+listView) + "\n" +
+			tui.Theme.Border.Width(max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render("Detail")+"\n"+viewportView)
+	} else {
+		content = lipgloss.JoinHorizontal(lipgloss.Top,
+			tui.Theme.FocusedBorder.Width(listWidth).Render(tui.Theme.PaneTitle.Render("Plugins")+"\n"+listView),
+			tui.Theme.Border.Width(rightWidth).Render(tui.Theme.PaneTitle.Render("Detail")+"\n"+viewportView))
+	}
 
 	// Footer with key hints
 	footer := components.NewHelpBar(
@@ -222,7 +226,7 @@ func (m *statusDashboardModel) View() string {
 		components.HelpBinding{Key: "/", Desc: "filter"},
 		components.HelpBinding{Key: "a", Desc: "suggest apply"},
 		components.HelpBinding{Key: "q", Desc: "quit"},
-	).View()
+	).ViewWidth(m.width)
 
 	return statusBar + "\n" + content + "\n" + footer
 }
@@ -243,8 +247,9 @@ func (m *statusDashboardModel) statusBarView() string {
 		totalUpgrades += len(ps.Upgrades.Operations)
 	}
 
-	configPart := fmt.Sprintf("config: %s", m.configPath)
-	driftPart := fmt.Sprintf("drift: %d changes across %d plugins", changes, changedPlugins)
+	configPart := fmt.Sprintf("config: %s", tui.Truncate(m.configPath, max(20, m.width-28)))
+	driftPart := fmt.Sprintf("drift: %d changes across %d %s", changes, changedPlugins,
+		plural(changedPlugins, "plugin", "plugins"))
 	if changes == 0 {
 		driftPart = "drift: in sync"
 	}
@@ -252,12 +257,21 @@ func (m *statusDashboardModel) statusBarView() string {
 	var parts []string
 	parts = append(parts, tui.Theme.Title.Render("Status Dashboard"))
 	parts = append(parts, tui.Theme.Dim.Render(configPart))
-	parts = append(parts, tui.Theme.Dim.Render(driftPart))
+	parts = append(parts, tui.Theme.Chip.Render(driftPart))
 	if totalUpgrades > 0 {
-		parts = append(parts, tui.Theme.Warn.Render(fmt.Sprintf("%d upgrades available", totalUpgrades)))
+		parts = append(parts, tui.Theme.Chip.Render(fmt.Sprintf("%d upgrades available", totalUpgrades)))
 	}
 
-	return strings.Join(parts, "  ")
+	chipWidth := max(1, m.width-lipgloss.Width(parts[0])-1)
+	title := parts[0] + " " + tui.Truncate(strings.Join(parts[2:], " "), chipWidth)
+	return title + "\n" + parts[1]
+}
+
+func plural(n int, singular, plural string) string {
+	if n == 1 {
+		return singular
+	}
+	return plural
 }
 
 // ──────────────────────────────────────────────
@@ -279,14 +293,16 @@ func (m *statusDashboardModel) updateViewport(idx int) {
 	b.WriteString("\n\n")
 
 	if !ps.Available {
-		b.WriteString(tui.Theme.Error.Render("unavailable: " + ps.Error))
+		b.WriteString(tui.Theme.Error.Render("unavailable") + "\n\n")
+		b.WriteString(tui.Theme.Dim.Render(tui.Truncate(ps.Error, max(20, m.viewport.Width-4))))
 		m.viewport.SetContent(b.String())
 		m.viewport.GotoTop()
 		return
 	}
 
 	if !ps.HasChanges() && !ps.HasUpgrades() {
-		b.WriteString(tui.Theme.Add.Render("in sync"))
+		b.WriteString(lipgloss.NewStyle().Width(max(20, m.viewport.Width-2)).Align(lipgloss.Center).
+			Render(tui.Theme.Add.Render("✓  in sync") + "\n" + tui.Theme.Dim.Render("declaration matches the live system")))
 		m.viewport.SetContent(b.String())
 		m.viewport.GotoTop()
 		return
@@ -304,51 +320,57 @@ func (m *statusDashboardModel) updateViewport(idx int) {
 	upgrades = append(upgrades, ps.Upgrades.Operations...)
 
 	if len(adds) > 0 {
-		b.WriteString(tui.Theme.Add.Render("+ adds"))
+		b.WriteString(tui.Theme.Add.Render(fmt.Sprintf("Adds (%d)", len(adds))))
 		b.WriteString("\n")
 		for _, op := range adds {
 			label := op.Target
 			if op.Detail != "" {
 				label = fmt.Sprintf("%s (%s)", op.Target, op.Detail)
 			}
-			b.WriteString("  ")
-			b.WriteString(label)
-			b.WriteString("\n")
+			b.WriteString(operationRow(op, label, m.viewport.Width))
 		}
 		b.WriteString("\n")
 	}
 
 	if len(removes) > 0 {
-		b.WriteString(tui.Theme.Remove.Render("- removes"))
+		b.WriteString(tui.Theme.Remove.Render(fmt.Sprintf("Removes (%d)", len(removes))))
 		b.WriteString("\n")
 		for _, op := range removes {
 			label := op.Target
 			if op.Detail != "" {
 				label = fmt.Sprintf("%s (%s)", op.Target, op.Detail)
 			}
-			b.WriteString("  ")
-			b.WriteString(label)
-			b.WriteString("\n")
+			b.WriteString(operationRow(op, label, m.viewport.Width))
 		}
 		b.WriteString("\n")
 	}
 
 	if len(upgrades) > 0 {
-		b.WriteString(tui.Theme.Warn.Render("↑ upgrades"))
+		b.WriteString(tui.Theme.Warn.Render(fmt.Sprintf("Upgrades (%d)", len(upgrades))))
 		b.WriteString("\n")
 		for _, op := range upgrades {
 			label := op.Target
 			if op.Detail != "" {
 				label = fmt.Sprintf("%s  %s", op.Target, op.Detail)
 			}
-			b.WriteString("  ")
-			b.WriteString(label)
-			b.WriteString("\n")
+			b.WriteString(operationRow(op, label, m.viewport.Width))
 		}
 	}
 
 	m.viewport.SetContent(b.String())
 	m.viewport.GotoTop()
+}
+
+func operationRow(op plugin.Operation, label string, width int) string {
+	style := tui.Theme.Add
+	prefix := "+"
+	switch op.Kind {
+	case plugin.OpRemove:
+		style, prefix = tui.Theme.Remove, "-"
+	case plugin.OpUpdate:
+		style, prefix = tui.Theme.Warn, "↑"
+	}
+	return fmt.Sprintf("  %s  %s\n", style.Render(prefix), tui.Truncate(label, max(1, width-8)))
 }
 
 // ──────────────────────────────────────────────
@@ -362,6 +384,16 @@ func (m *statusDashboardModel) updateList(msg tea.Msg) tea.Cmd {
 }
 
 func (m *statusDashboardModel) resizePanes() {
+	if tui.Narrow(m.width) {
+		w := max(12, m.width-4)
+		available := max(6, m.height-11)
+		h := available / 2
+		m.list.SetWidth(w)
+		m.list.SetHeight(h)
+		m.viewport.Width = w
+		m.viewport.Height = max(3, available-h)
+		return
+	}
 	listWidth := m.width * 30 / 100
 	if listWidth < 10 {
 		listWidth = 10
@@ -370,7 +402,7 @@ func (m *statusDashboardModel) resizePanes() {
 	if rightWidth < 10 {
 		rightWidth = 10
 	}
-	listHeight := m.height - 6
+	listHeight := max(3, m.height-7)
 	if listHeight < 5 {
 		listHeight = 5
 	}

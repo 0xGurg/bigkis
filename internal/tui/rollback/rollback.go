@@ -113,7 +113,7 @@ func NewRollbackBrowser() (*RollbackBrowser, error) {
 		items[i] = item
 	}
 
-	l := list.New(items, list.NewDefaultDelegate(), 30, 20)
+	l := list.New(items, components.NewListDelegate(), 30, 20)
 	l.SetShowTitle(false)
 	l.SetShowStatusBar(true)
 	l.SetShowHelp(false)
@@ -253,7 +253,10 @@ func (m *rollbackBrowserModel) View() string {
 	}
 
 	if len(m.scripts) == 0 {
-		return tui.Theme.Dim.Render("No rollback scripts found.")
+		return tui.Theme.Border.Width(max(20, m.width-2)).Render(
+			tui.Theme.PaneTitle.Render("Rollback history") + "\n\n" +
+				tui.Theme.Dim.Render("No rollback scripts found.") + "\n" +
+				tui.Theme.Dim.Render("Snapshots will appear here after an apply."))
 	}
 
 	listView := m.list.View()
@@ -263,21 +266,26 @@ func (m *rollbackBrowserModel) View() string {
 
 	header := tui.Theme.Title.Render("Rollback Browser") + "\n"
 
-	content := lipgloss.JoinHorizontal(
-		lipgloss.Top,
-		tui.Theme.Border.Width(listWidth).Render(listView),
-		tui.Theme.Border.Width(rightWidth).Render(viewportView),
-	)
+	var content string
+	if tui.Narrow(m.width) {
+		content = tui.Theme.FocusedBorder.Width(max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render("Scripts")+"\n"+listView) + "\n" +
+			tui.Theme.Border.Width(max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render("Preview")+"\n"+viewportView)
+	} else {
+		content = lipgloss.JoinHorizontal(lipgloss.Top,
+			tui.Theme.FocusedBorder.Width(listWidth).Render(tui.Theme.PaneTitle.Render("Scripts")+"\n"+listView),
+			tui.Theme.Border.Width(rightWidth).Render(tui.Theme.PaneTitle.Render("Preview")+"\n"+viewportView))
+	}
 
 	var footer string
 	if m.confirming {
-		footer = "\n" + m.confirm.View()
+		warnFrame := tui.Theme.FocusedBorder.BorderForeground(tui.Theme.Yellow)
+		footer = "\n" + warnFrame.Render(tui.Theme.Warn.Render("DESTRUCTIVE ACTION")+"\n"+m.confirm.View())
 	} else {
 		footer = "\n" + components.NewHelpBar(
 			components.HelpBinding{Key: "↑↓", Desc: "navigate"},
 			components.HelpBinding{Key: "enter", Desc: "select"},
 			components.HelpBinding{Key: "q", Desc: "quit"},
-		).View()
+		).ViewWidth(m.width)
 	}
 
 	return header + content + footer
@@ -332,6 +340,10 @@ func (m *rollbackBrowserModel) rebuildList() {
 // current total width. The result is shared by View() (read-only) and
 // resizePanes() (which applies the sizes).
 func (m *rollbackBrowserModel) paneWidths() (int, int) {
+	if tui.Narrow(m.width) {
+		w := max(12, m.width-4)
+		return w, w
+	}
 	listWidth := m.width * 40 / 100
 	rightWidth := m.width - listWidth - 4
 	return listWidth, rightWidth
@@ -340,7 +352,12 @@ func (m *rollbackBrowserModel) paneWidths() (int, int) {
 func (m *rollbackBrowserModel) resizePanes() {
 	listWidth, rightWidth := m.paneWidths()
 	m.list.SetWidth(listWidth)
-	m.list.SetHeight(m.height - 6)
+	h := max(3, m.height-7)
+	if tui.Narrow(m.width) {
+		available := max(6, m.height-9)
+		h = available / 2
+	}
+	m.list.SetHeight(h)
 	m.viewport.Width = rightWidth
-	m.viewport.Height = m.height - 6
+	m.viewport.Height = h
 }

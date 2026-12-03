@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"sort"
 	"strings"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/0xGurg/bigkis/internal/state"
 	"github.com/0xGurg/bigkis/internal/tui"
 	applyreview "github.com/0xGurg/bigkis/internal/tui/apply"
+	"github.com/0xGurg/bigkis/internal/tui/progress"
 	tuirollback "github.com/0xGurg/bigkis/internal/tui/rollback"
 	"github.com/0xGurg/bigkis/internal/tui/status"
 	"github.com/0xGurg/bigkis/internal/ui"
@@ -101,7 +103,8 @@ func applyCommand() *cli.Command {
 			&cli.StringSliceFlag{Name: "only", Usage: "only run these plugins (comma-separated)"},
 			&cli.StringSliceFlag{Name: "skip", Usage: "skip these plugins (comma-separated)"},
 			&cli.BoolFlag{Name: "no-upgrade", Usage: "skip system package upgrades (only install/remove to match the declaration)"},
-			&cli.BoolFlag{Name: "select", Usage: "interactive review with per-operation checkboxes (requires --interactive TTY)"},
+			&cli.BoolFlag{Name: "verbose", Usage: "show command output and detailed progress"},
+			&cli.BoolFlag{Name: "select", Usage: "interactive review with per-operation checkboxes (TTY only)"},
 		},
 		Action: runApply,
 	}
@@ -648,7 +651,9 @@ func runApply(c *cli.Context) error {
 	// TUI plan review: replaces the text confirm prompt with an interactive review.
 	// Gated: not --dry-run (already handled), not --yes (user skipped confirm),
 	// not --json (JSON path), and terminal is interactive.
+	usedReviewTUI := false
 	if !dryRun && !c.Bool("yes") && (plan.overall || !noUpgrade) && tui.ShouldUse(os.Stdout, os.Stdin, c.Bool("json"), c.Bool("quiet")) {
+		usedReviewTUI = true
 		// Collect pending upgrades for TUI display
 		var upgradeReports []plugin.UpgradeReport
 		if !noUpgrade {
@@ -727,44 +732,87 @@ func runApply(c *cli.Context) error {
 	}
 
 	r := runner.New(false)
-	if !noUpgrade {
+	if !c.Bool("verbose") {
+		// Default output is intentionally concise: plugins still report
+		// high-level steps through u, but normal command chatter stays hidden.
+		// Keep stderr so failures can still explain themselves.
+		r.Stdout = io.Discard
+	}
+	run := applyRun{
+		cfg:            cfg,
+		st:             st,
+		plan:           plan,
+		upgradePlugins: upgradePlugins,
+		statePath:      statePath,
+		noUpgrade:      noUpgrade,
+		noRollback:     c.Bool("no-rollback"),
+		noLock:         c.Bool("no-lock"),
+		lockPath:       c.String("lock"),
+		r:              r,
+		u:              u,
+	}
+	if usedReviewTUI && canUseProgressTUI() {
+		return runApplyProgress(c, run)
+	}
+	return executeApply(run, nil)
+}
+
+// canUseProgressTUI avoids taking over stdin for sudo's password prompt. The
+// progress screen is safe only when apply already has the privileges it needs.
+func canUseProgressTUI() bool {
+	if os.Geteuid() == 0 {
+		return true
+	}
+	return exec.Command("sudo", "-n", "true").Run() == nil
+}
+
+// applyRun bundles everything needed to execute a confirmed plan. It is shared
+// by the line-based path and the interactive progress screen.
+type applyRun struct {
+	cfg            *config.Config
+	st             *state.State
+	plan           planResult
+	upgradePlugins []plugin.Plugin
+	statePath      string
+	noUpgrade      bool
+	noRollback     bool
+	noLock         bool
+	lockPath       string
+	r              *runner.Runner
+	u              *ui.UI
+}
+
+// executeApply performs upgrades, applies stages, writes state/lock/rollback,
+// and reports plugin lifecycle events when emit is non-nil.
+func executeApply(run applyRun, emit func(progress.Event)) error {
+	u, cfg, st, r := run.u, run.cfg, run.st, run.r
+
+	if !run.noUpgrade {
 		u.Info("upgrading packages")
-		if err := runUpgrades(upgradePlugins, cfg, st, r, u); err != nil {
+		if err := runUpgradesWithEvents(run.upgradePlugins, cfg, st, r, u, emit); err != nil {
 			// Some upgrades failed but others may have succeeded. Continue
-			// with apply so that install/remove operations still run for
-			// plugins whose upgrades worked. The error is reported at the end.
+			// with apply so install/remove operations still run for plugins
+			// whose upgrades worked.
 			u.Warn("some upgrades failed (continuing with apply): %v", err)
 		}
 	}
 
-	if !plan.overall {
-		if err := persistInSync(plan.insync, cfg, st, statePath, u); err != nil {
+	if !run.plan.overall {
+		if err := persistInSyncWithEvents(run.plan.insync, cfg, st, run.statePath, u, emit); err != nil {
 			return err
 		}
-		u.Dim("state saved to %s", statePath)
-		if !c.Bool("no-lock") {
-			lockPath := c.String("lock")
-			if lockPath == "" {
-				lockPath = lockfile.DefaultPath(cfg.Path)
-			}
-			if err := lockfile.Write(lockPath, cfg); err != nil {
-				u.Warn("could not write lockfile: %v", err)
-			} else {
-				u.Dim("lockfile: %s", lockPath)
-			}
-		}
+		u.Dim("state saved to %s", run.statePath)
+		writeApplyLock(run)
 		u.Info("done")
 		return nil
 	}
 
 	u.Info("applying")
-	applied, applyErr := applyStages(plan.stages, cfg, st, statePath, r, u)
+	applied, applyErr := applyStagesWithEvents(run.plan.stages, cfg, st, run.statePath, r, u, emit)
 
 	// Always write the rollback script for the stages that actually applied,
-	// even on partial failure. Earlier versions wrote the rollback before
-	// any stage ran, so a partial-failure rollback would try to undo work
-	// that never happened.
-	if !c.Bool("no-rollback") {
+	// even on partial failure.
+	if !run.noRollback {
 		var ops []rollback.Op
 		for _, s := range applied {
 			ops = append(ops, rollback.OpsForReport(s.Plugin.Name(), cfg, s.Report)...)
@@ -779,33 +827,131 @@ func runApply(c *cli.Context) error {
 	}
 
 	if applyErr != nil {
-		// Partial failure: still persist state for plugins that succeeded
-		// so a subsequent apply doesn't re-plan their work.
-		if err := persistInSync(plan.insync, cfg, st, statePath, u); err != nil {
+		// Partial failure: still persist state for plugins that succeeded so a
+		// subsequent apply doesn't re-plan their work.
+		if err := persistInSyncWithEvents(run.plan.insync, cfg, st, run.statePath, u, emit); err != nil {
 			u.Warn("could not save state after partial failure: %v", err)
 		}
 		return applyErr
 	}
 
-	if err := persistInSync(plan.insync, cfg, st, statePath, u); err != nil {
+	if err := persistInSyncWithEvents(run.plan.insync, cfg, st, run.statePath, u, emit); err != nil {
 		return err
 	}
-	u.Dim("state saved to %s", statePath)
-
-	if !c.Bool("no-lock") {
-		lockPath := c.String("lock")
-		if lockPath == "" {
-			lockPath = lockfile.DefaultPath(cfg.Path)
-		}
-		if err := lockfile.Write(lockPath, cfg); err != nil {
-			u.Warn("could not write lockfile: %v", err)
-		} else {
-			u.Dim("lockfile: %s", lockPath)
-		}
-	}
-
+	u.Dim("state saved to %s", run.statePath)
+	writeApplyLock(run)
 	u.Info("done")
 	return nil
+}
+
+func writeApplyLock(run applyRun) {
+	if run.noLock {
+		return
+	}
+	lockPath := run.lockPath
+	if lockPath == "" {
+		lockPath = lockfile.DefaultPath(run.cfg.Path)
+	}
+	if err := lockfile.Write(lockPath, run.cfg); err != nil {
+		run.u.Warn("could not write lockfile: %v", err)
+	} else {
+		run.u.Dim("lockfile: %s", lockPath)
+	}
+}
+
+func emitProgress(emit func(progress.Event), event progress.Event) {
+	if emit != nil {
+		emit(event)
+	}
+}
+
+func buildProgressTasks(plan planResult, upgrades []plugin.Plugin, noUpgrade bool) []progress.Task {
+	var tasks []progress.Task
+	if !noUpgrade {
+		for _, p := range upgrades {
+			tasks = append(tasks, progress.Task{Name: p.Name(), Phase: progress.PhaseUpgrade})
+		}
+	}
+	for _, s := range plan.stages {
+		tasks = append(tasks, progress.Task{
+			Name:       s.Plugin.Name(),
+			Phase:      progress.PhaseApply,
+			Operations: len(s.Report.Operations),
+		})
+	}
+	for _, p := range plan.insync {
+		tasks = append(tasks, progress.Task{Name: p.Name(), Phase: progress.PhaseSync})
+	}
+	return tasks
+}
+
+// runApplyProgress keeps the terminal inside Bubble Tea while apply runs, so
+// installation output can be summarized live and shown in full with --verbose.
+func runApplyProgress(c *cli.Context, base applyRun) error {
+	tasks := buildProgressTasks(base.plan, base.upgradePlugins, base.noUpgrade)
+	exec := func(emit func(progress.Event)) error {
+		u := ui.New(progressUIWriter{emit: emit}, strings.NewReader(""), false, true)
+		r := runner.New(false)
+		r.Stdout = progressCmdWriter{emit: emit, kind: progress.EventOutput}
+		// Surface command errors/warnings even when the full log is hidden.
+		r.Stderr = progressCmdWriter{emit: emit, kind: progress.EventStep}
+		run := base
+		run.u, run.r = u, r
+		return executeApply(run, emit)
+	}
+
+	model := progress.New(tasks, c.Bool("verbose"), exec)
+	program := tui.NewProgram(model)
+	if _, err := program.Run(); err != nil {
+		return err
+	}
+	if !model.Finished() {
+		return errors.New("apply interrupted before completion")
+	}
+	return model.Err()
+}
+
+// progressUIWriter turns UI status lines into concise progress steps.
+type progressUIWriter struct{ emit func(progress.Event) }
+
+func (w progressUIWriter) Write(p []byte) (int, error) {
+	emitLines(p, func(line string) {
+		emitProgress(w.emit, progress.Event{Kind: progress.EventStep, Text: cleanProgressLine(line)})
+	})
+	return len(p), nil
+}
+
+// progressCmdWriter turns command output into progress events. Stdout is
+// verbose-only; stderr is also surfaced as the current step so failures remain
+// visible in the concise view.
+type progressCmdWriter struct {
+	emit func(progress.Event)
+	kind progress.EventKind
+}
+
+func (w progressCmdWriter) Write(p []byte) (int, error) {
+	emitLines(p, func(line string) {
+		emitProgress(w.emit, progress.Event{Kind: w.kind, Text: line})
+	})
+	return len(p), nil
+}
+
+func emitLines(p []byte, fn func(string)) {
+	text := strings.ReplaceAll(string(p), "\r", "")
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			fn(line)
+		}
+	}
+}
+
+func cleanProgressLine(line string) string {
+	line = strings.TrimSpace(line)
+	for _, prefix := range []string{":: ", "-> ", "warning: ", "error: "} {
+		line = strings.TrimPrefix(line, prefix)
+	}
+	return line
 }
 
 // stage pairs a plugin with the report it produced from Plan, so Apply can
@@ -874,27 +1020,38 @@ func planAll(cfg *config.Config, st *state.State, plugins []plugin.Plugin, u *ui
 // matches reality even on partial failure. A multi-error is returned if any
 // stages failed.
 func applyStages(stages []stage, cfg *config.Config, st *state.State, statePath string, r *runner.Runner, u *ui.UI) ([]stage, error) {
+	return applyStagesWithEvents(stages, cfg, st, statePath, r, u, nil)
+}
+
+func applyStagesWithEvents(stages []stage, cfg *config.Config, st *state.State, statePath string, r *runner.Runner, u *ui.UI, emit func(progress.Event)) ([]stage, error) {
 	var applied []stage
 	var errs []string
 	for _, s := range stages {
-		u.Info("plugin: %s", s.Plugin.Name())
+		name := s.Plugin.Name()
+		emitProgress(emit, progress.Event{Kind: progress.EventPluginStart, Plugin: name, Phase: progress.PhaseApply, Text: "applying " + name})
+		u.Info("plugin: %s", name)
 		if err := s.Plugin.Apply(cfg, st, s.Report, r, u); err != nil {
-			u.Warn("%s apply failed: %v", s.Plugin.Name(), err)
-			errs = append(errs, fmt.Sprintf("%s: %v", s.Plugin.Name(), err))
+			u.Warn("%s apply failed: %v", name, err)
+			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
+			emitProgress(emit, progress.Event{Kind: progress.EventPluginDone, Plugin: name, Phase: progress.PhaseApply, Err: err})
 			continue
 		}
-		if err := s.Plugin.PersistState(cfg, st); err != nil {
-			u.Warn("%s persist state failed: %v", s.Plugin.Name(), err)
-			errs = append(errs, fmt.Sprintf("%s persist: %v", s.Plugin.Name(), err))
+		persistErr := s.Plugin.PersistState(cfg, st)
+		if persistErr != nil {
+			u.Warn("%s persist state failed: %v", name, persistErr)
+			errs = append(errs, fmt.Sprintf("%s persist: %v", name, persistErr))
 			// Apply succeeded but persist failed — still count as applied
 			// since the system was changed.
 		}
 		if statePath != "" {
 			if err := state.Save(statePath, st); err != nil {
-				return applied, fmt.Errorf("checkpoint state after %s: %w", s.Plugin.Name(), err)
+				err = fmt.Errorf("checkpoint state after %s: %w", name, err)
+				emitProgress(emit, progress.Event{Kind: progress.EventPluginDone, Plugin: name, Phase: progress.PhaseApply, Err: err})
+				return applied, err
 			}
 		}
 		applied = append(applied, s)
+		emitProgress(emit, progress.Event{Kind: progress.EventPluginDone, Plugin: name, Phase: progress.PhaseApply, Err: persistErr})
 	}
 	if len(errs) > 0 {
 		return applied, fmt.Errorf("apply failures: %s", strings.Join(errs, "; "))
@@ -908,12 +1065,20 @@ func applyStages(stages []stage, cfg *config.Config, st *state.State, statePath 
 // in plan.Compute. Plugins with pending stages already had PersistState
 // called inside applyStages and shouldn't appear in this list.
 func persistInSync(plugins []plugin.Plugin, cfg *config.Config, st *state.State, statePath string, u *ui.UI) error {
+	return persistInSyncWithEvents(plugins, cfg, st, statePath, u, nil)
+}
+
+func persistInSyncWithEvents(plugins []plugin.Plugin, cfg *config.Config, st *state.State, statePath string, u *ui.UI, emit func(progress.Event)) error {
 	if len(plugins) == 0 {
 		return nil
 	}
 	for _, p := range plugins {
-		if err := p.PersistState(cfg, st); err != nil {
-			return fmt.Errorf("%s persist state: %w", p.Name(), err)
+		name := p.Name()
+		emitProgress(emit, progress.Event{Kind: progress.EventPluginStart, Plugin: name, Phase: progress.PhaseSync, Text: "saving state for " + name})
+		err := p.PersistState(cfg, st)
+		emitProgress(emit, progress.Event{Kind: progress.EventPluginDone, Plugin: name, Phase: progress.PhaseSync, Err: err})
+		if err != nil {
+			return fmt.Errorf("%s persist state: %w", name, err)
 		}
 	}
 	if statePath != "" {
@@ -1106,16 +1271,26 @@ func pluginsForUpgrade(all []plugin.Plugin, unavailable []string) []plugin.Plugi
 // upgrade fails, the error is recorded and the remaining plugins still run.
 // A multi-error is returned if any upgrades failed.
 func runUpgrades(plugins []plugin.Plugin, cfg *config.Config, st *state.State, r *runner.Runner, u *ui.UI) error {
+	return runUpgradesWithEvents(plugins, cfg, st, r, u, nil)
+}
+
+func runUpgradesWithEvents(plugins []plugin.Plugin, cfg *config.Config, st *state.State, r *runner.Runner, u *ui.UI, emit func(progress.Event)) error {
 	var errs []string
 	for _, p := range plugins {
+		name := p.Name()
 		if err := p.Available(cfg); err != nil {
-			u.Warn("%s: unavailable (%v); skipping upgrade", p.Name(), err)
+			u.Warn("%s: unavailable (%v); skipping upgrade", name, err)
+			emitProgress(emit, progress.Event{Kind: progress.EventPluginDone, Plugin: name, Phase: progress.PhaseUpgrade, Err: err})
 			continue
 		}
+		emitProgress(emit, progress.Event{Kind: progress.EventPluginStart, Plugin: name, Phase: progress.PhaseUpgrade, Text: "upgrading " + name})
 		if err := p.Upgrade(cfg, st, r, u); err != nil {
-			u.Warn("%s upgrade failed: %v", p.Name(), err)
-			errs = append(errs, fmt.Sprintf("%s: %v", p.Name(), err))
+			u.Warn("%s upgrade failed: %v", name, err)
+			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
+			emitProgress(emit, progress.Event{Kind: progress.EventPluginDone, Plugin: name, Phase: progress.PhaseUpgrade, Err: err})
+			continue
 		}
+		emitProgress(emit, progress.Event{Kind: progress.EventPluginDone, Plugin: name, Phase: progress.PhaseUpgrade})
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("upgrade failures: %s", strings.Join(errs, "; "))
@@ -1238,7 +1413,7 @@ _bigkis_complete() {
 
     case "${words[1]}" in
         apply)
-            COMPREPLY=( $(compgen -W "--dry-run --yes --quiet --json --only --skip --no-upgrade --no-rollback --no-lock --lock --select --config" -- "$cur") )
+            COMPREPLY=( $(compgen -W "--dry-run --yes --quiet --json --only --skip --no-upgrade --verbose --no-rollback --no-lock --lock --select --config" -- "$cur") )
             ;;
         status)
             COMPREPLY=( $(compgen -W "--json --exit-on-drift --only --skip --upgrades --config" -- "$cur") )
@@ -1278,7 +1453,7 @@ _bigkis() {
     return
   fi
   case "$words[2]" in
-    apply)      _arguments '--dry-run' '--yes' '--quiet' '--json' '--only=' '--skip=' '--no-upgrade' '--no-rollback' '--no-lock' '--lock=' '--select' '--config=' ;;
+    apply)      _arguments '--dry-run' '--yes' '--quiet' '--json' '--only=' '--skip=' '--no-upgrade' '--verbose' '--no-rollback' '--no-lock' '--lock=' '--select' '--config=' ;;
     status)     _arguments '--json' '--exit-on-drift' '--only=' '--skip=' '--upgrades' '--config=' ;;
     doctor)     _arguments '--json' '--config=' ;;
     import)     _arguments '--output=' '--only=' '--aur-helper=' '--node-manager=' '--interactive' ;;
@@ -1306,6 +1481,7 @@ complete -c bigkis -n '__fish_seen_subcommand_from apply'  -l json        -d 'em
 complete -c bigkis -n '__fish_seen_subcommand_from apply'  -l only        -d 'plugins to include'
 complete -c bigkis -n '__fish_seen_subcommand_from apply'  -l skip        -d 'plugins to skip'
 complete -c bigkis -n '__fish_seen_subcommand_from apply'  -l no-upgrade  -d 'skip system upgrades'
+complete -c bigkis -n '__fish_seen_subcommand_from apply'  -l verbose    -d 'show command output and detailed progress'
 complete -c bigkis -n '__fish_seen_subcommand_from apply'  -l no-rollback -d 'do not write rollback'
 complete -c bigkis -n '__fish_seen_subcommand_from apply'  -l no-lock     -d 'do not write lockfile'
 complete -c bigkis -n '__fish_seen_subcommand_from apply'  -l lock        -d 'lockfile path'
