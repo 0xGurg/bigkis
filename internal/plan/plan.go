@@ -13,9 +13,10 @@ import "sort"
 //	              don't yank packages the user installed manually)
 //	ignored     - never touch
 type Diff struct {
-	Add    []string
-	Remove []string
-	Keep   []string
+	Add     []string
+	Remove  []string
+	Keep    []string
+	Promote []string // declared packages present only as dependencies
 }
 
 // Compute computes additions and removals.
@@ -68,9 +69,9 @@ func Compute(declared, actual, lastApplied, ignored []string) Diff {
 	return d
 }
 
-// HasChanges returns true if there is anything to add or remove.
+// HasChanges returns true if there is anything to add, remove, or promote.
 func (d Diff) HasChanges() bool {
-	return len(d.Add) > 0 || len(d.Remove) > 0
+	return len(d.Add) > 0 || len(d.Remove) > 0 || len(d.Promote) > 0
 }
 
 func toSet(items []string) map[string]struct{} {

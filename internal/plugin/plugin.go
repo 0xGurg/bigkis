@@ -75,7 +75,9 @@ type OpKind int
 const (
 	OpAdd OpKind = iota
 	OpRemove
-	OpUpdate // installed package has a newer version available
+	OpUpdate  // installed package has a newer version available
+	OpPromote // declared package is installed as a dependency; mark explicit
+	OpDemote  // rollback inverse of OpPromote
 )
 
 func (r Report) HasChanges() bool { return len(r.Operations) > 0 }

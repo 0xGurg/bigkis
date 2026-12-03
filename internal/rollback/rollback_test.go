@@ -18,18 +18,22 @@ func TestOpsForReport_InvertsOperations(t *testing.T) {
 		Operations: []plugin.Operation{
 			{Kind: plugin.OpAdd, Target: "neovim"},
 			{Kind: plugin.OpRemove, Target: "vim"},
+			{Kind: plugin.OpPromote, Target: "go"},
 		},
 	}
 	ops := OpsForReport("pacman", cfg, r)
-	if len(ops) != 2 {
-		t.Fatalf("len(ops) = %d, want 2", len(ops))
+	if len(ops) != 3 {
+		t.Fatalf("len(ops) = %d, want 3", len(ops))
 	}
-	// Add becomes Remove; Remove becomes Add (rollback inverts).
+	// Add becomes Remove; Remove becomes Add; Promote becomes Demote.
 	if ops[0].Kind != plugin.OpRemove || ops[0].Target != "neovim" {
 		t.Errorf("op[0] = %+v, want Remove neovim", ops[0])
 	}
 	if ops[1].Kind != plugin.OpAdd || ops[1].Target != "vim" {
 		t.Errorf("op[1] = %+v, want Add vim", ops[1])
+	}
+	if ops[2].Kind != plugin.OpDemote || ops[2].Target != "go" {
+		t.Errorf("op[2] = %+v, want Demote go", ops[2])
 	}
 }
 
@@ -134,6 +138,14 @@ func TestPacmanCommand(t *testing.T) {
 	}
 	cmd = pacmanCommand(plugin.OpRemove)(emitArgs{targets: []string{"git"}})
 	if !strings.Contains(cmd, "pacman -Rns --noconfirm") {
+		t.Errorf("got %q", cmd)
+	}
+	cmd = pacmanCommand(plugin.OpPromote)(emitArgs{targets: []string{"go"}})
+	if !strings.Contains(cmd, "pacman -D --asexplicit go") {
+		t.Errorf("got %q", cmd)
+	}
+	cmd = pacmanCommand(plugin.OpDemote)(emitArgs{targets: []string{"go"}})
+	if !strings.Contains(cmd, "pacman -D --asdeps go") {
 		t.Errorf("got %q", cmd)
 	}
 }
@@ -330,5 +342,33 @@ func TestNewID_Unique(t *testing.T) {
 	t2 := time.Date(2026, 5, 7, 12, 0, 0, 2, time.UTC)
 	if newID(t1) == newID(t2) {
 		t.Errorf("expected distinct IDs for 1ns-apart times")
+	}
+}
+
+func TestWrite_PacmanRollbackOrder(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", tmp)
+	t.Setenv("HOME", tmp)
+	path, err := Write([]Op{
+		{Plugin: "pacman", Kind: plugin.OpAdd, Target: "nvidia"},
+		{Plugin: "pacman", Kind: plugin.OpRemove, Target: "nvidia-dkms"},
+		{Plugin: "pacman", Kind: plugin.OpDemote, Target: "go"},
+	})
+	if err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(data)
+	remove := strings.Index(body, "pacman -Rns --noconfirm nvidia-dkms")
+	add := strings.Index(body, "pacman -S --needed --noconfirm nvidia")
+	demote := strings.Index(body, "pacman -D --asdeps go")
+	if remove < 0 || add < 0 || demote < 0 {
+		t.Fatalf("missing rollback commands:\n%s", body)
+	}
+	if remove >= add || add >= demote {
+		t.Fatalf("wrong rollback order:\n%s", body)
 	}
 }

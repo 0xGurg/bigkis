@@ -308,12 +308,15 @@ func (m *statusDashboardModel) updateViewport(idx int) {
 		return
 	}
 
-	// Group by kind: adds first, then removes, then upgrades
-	var adds, removes, upgrades []plugin.Operation
+	// Group by kind: adds, promotes, removes, then upgrades.
+	var adds, promotes, removes, upgrades []plugin.Operation
 	for _, op := range ps.Report.Operations {
-		if op.Kind == plugin.OpAdd {
+		switch op.Kind {
+		case plugin.OpAdd:
 			adds = append(adds, op)
-		} else {
+		case plugin.OpPromote:
+			promotes = append(promotes, op)
+		default:
 			removes = append(removes, op)
 		}
 	}
@@ -323,6 +326,19 @@ func (m *statusDashboardModel) updateViewport(idx int) {
 		b.WriteString(tui.Theme.Add.Render(fmt.Sprintf("Adds (%d)", len(adds))))
 		b.WriteString("\n")
 		for _, op := range adds {
+			label := op.Target
+			if op.Detail != "" {
+				label = fmt.Sprintf("%s (%s)", op.Target, op.Detail)
+			}
+			b.WriteString(operationRow(op, label, m.viewport.Width))
+		}
+		b.WriteString("\n")
+	}
+
+	if len(promotes) > 0 {
+		b.WriteString(tui.Theme.Info.Render(fmt.Sprintf("Promotes (%d)", len(promotes))))
+		b.WriteString("\n")
+		for _, op := range promotes {
 			label := op.Target
 			if op.Detail != "" {
 				label = fmt.Sprintf("%s (%s)", op.Target, op.Detail)
@@ -369,6 +385,10 @@ func operationRow(op plugin.Operation, label string, width int) string {
 		style, prefix = tui.Theme.Remove, "-"
 	case plugin.OpUpdate:
 		style, prefix = tui.Theme.Warn, "↑"
+	case plugin.OpPromote:
+		style, prefix = tui.Theme.Info, "="
+	case plugin.OpDemote:
+		style, prefix = tui.Theme.Dim, "~"
 	}
 	return fmt.Sprintf("  %s  %s\n", style.Render(prefix), tui.Truncate(label, max(1, width-8)))
 }

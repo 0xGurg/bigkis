@@ -314,6 +314,13 @@ func TestApply_AcceptsSubsetReport(t *testing.T) {
 	if err := p.Apply(cfg, &state.State{}, report, applyF.Runner, silentUI()); err != nil {
 		t.Fatalf("Apply with subset report should succeed, got: %v", err)
 	}
+	if len(applyF.Calls) != 1 {
+		t.Fatalf("subset apply should issue one call, got %+v", applyF.Calls)
+	}
+	want := []string{"-S", "--needed", "--noconfirm", "git"}
+	if !reflect.DeepEqual(applyF.Calls[0].Args, want) {
+		t.Fatalf("argv = %v, want %v", applyF.Calls[0].Args, want)
+	}
 }
 
 func TestApply_DemotesBeforeInstalling(t *testing.T) {
@@ -408,7 +415,7 @@ func TestUpgrade_RunsSyu(t *testing.T) {
 	}
 }
 
-func TestPlan_TracksDependencyOnlyPackagesWithoutOperation(t *testing.T) {
+func TestPlan_TracksDependencyOnlyPackagesAsPromotions(t *testing.T) {
 	stubLookPath(t)
 	f := runner.NewFake()
 	f.Respond = func(name string, args []string) (string, string, int, error) {
@@ -430,18 +437,18 @@ func TestPlan_TracksDependencyOnlyPackagesWithoutOperation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Plan: %v", err)
 	}
-	if len(report.Operations) != 0 {
-		t.Fatalf("expected no executable ops, got %+v", report.Operations)
+	if len(report.Operations) != 1 || report.Operations[0].Kind != plugin.OpPromote || report.Operations[0].Target != "qt6-svg" {
+		t.Fatalf("expected promote qt6-svg, got %+v", report.Operations)
 	}
 	if len(p.cachedDiff.Add) != 0 {
 		t.Fatalf("expected no install adds, got %v", p.cachedDiff.Add)
 	}
-	if !reflect.DeepEqual(p.DependencyInstalled(), []string{"qt6-svg"}) {
-		t.Fatalf("DependencyInstalled = %v", p.DependencyInstalled())
+	if !reflect.DeepEqual(p.cachedDiff.Promote, []string{"qt6-svg"}) {
+		t.Fatalf("promote = %v", p.cachedDiff.Promote)
 	}
 }
 
-func TestApply_DoesNotPromoteDependencyOnlyPackages(t *testing.T) {
+func TestApply_PromotesDependencyOnlyPackages(t *testing.T) {
 	stubLookPath(t)
 	planF := runner.NewFake()
 	planF.Respond = func(name string, args []string) (string, string, int, error) {
@@ -471,17 +478,30 @@ func TestApply_DoesNotPromoteDependencyOnlyPackages(t *testing.T) {
 	if err := p.Apply(cfg, &state.State{}, report, applyF.Runner, silentUI()); err != nil {
 		t.Fatalf("Apply: %v", err)
 	}
-	if len(applyF.Calls) != 0 {
-		t.Fatalf("expected no pacman calls, got %+v", applyF.Calls)
+	if len(applyF.Calls) != 1 {
+		t.Fatalf("expected one promotion call, got %+v", applyF.Calls)
+	}
+	want := []string{"-D", "--asexplicit", "qt6-svg"}
+	if !reflect.DeepEqual(applyF.Calls[0].Args, want) {
+		t.Fatalf("argv = %v, want %v", applyF.Calls[0].Args, want)
 	}
 }
 
 func TestDependencyInstalledDeclarationConvergesAcrossApplies(t *testing.T) {
 	fakeBin := t.TempDir()
+	explicitMarker := filepath.Join(fakeBin, "qt6-explicit")
+	t.Setenv("QT6_EXPLICIT_MARKER", explicitMarker)
 	fakePacman := filepath.Join(fakeBin, "pacman")
 	if err := os.WriteFile(fakePacman, []byte(`#!/bin/sh
 case "$1 $2" in
-  '-Qi qt6-svg') printf 'Name : qt6-svg\nVersion : 6.8.0-1\n' ;;
+  '-Qi qt6-svg')
+    printf 'Name : qt6-svg\nVersion : 6.8.0-1\n'
+    if [ -f "$QT6_EXPLICIT_MARKER" ]; then
+      printf 'Install Reason : Explicitly installed\n'
+    else
+      printf 'Install Reason : Installed as a dependency for another package\n'
+    fi
+    ;;
   '-Qm qt6-svg') exit 1 ;;
   *) exit 2 ;;
 esac
@@ -491,15 +511,20 @@ esac
 	t.Setenv("PATH", fakeBin)
 
 	gitInstalled := false
+	qt6Explicit := false
 	probe := runner.NewFake()
 	probe.Respond = func(name string, args []string) (string, string, int, error) {
 		if name == "pacman" && len(args) == 1 {
 			switch args[0] {
 			case "-Qqen":
-				if gitInstalled {
-					return "git\n", "", 0, nil
+				var explicit string
+				if qt6Explicit {
+					explicit = "qt6-svg\n"
 				}
-				return "", "", 0, nil
+				if gitInstalled {
+					explicit += "git\n"
+				}
+				return explicit, "", 0, nil
 			case "-Qq":
 				installed := "qt6-svg\n"
 				if gitInstalled {
@@ -517,8 +542,8 @@ esac
 		Pacman: config.Pacman{Packages: []string{"qt6-svg", "git"}},
 	}
 	st := &state.State{}
-	if got := explain.Inspect("qt6-svg", cfg, st).StatusLine; got != "in sync" {
-		t.Fatalf("explain before first apply = %q, want in sync for installed dependency", got)
+	if got := explain.Inspect("qt6-svg", cfg, st).StatusLine; !strings.Contains(got, "dependency") {
+		t.Fatalf("explain before first apply = %q, want dependency drift", got)
 	}
 
 	for apply := 1; apply <= 2; apply++ {
@@ -526,19 +551,32 @@ esac
 		if err != nil {
 			t.Fatalf("Plan before apply #%d: %v", apply, err)
 		}
-		if got := p.DependencyInstalled(); !reflect.DeepEqual(got, []string{"qt6-svg"}) {
-			t.Fatalf("dependency-installed packages before apply #%d = %v, want [qt6-svg]", apply, got)
-		}
 		if apply == 1 {
-			if len(report.Operations) != 1 || report.Operations[0].Kind != plugin.OpAdd || report.Operations[0].Target != "git" {
-				t.Fatalf("first plan = %+v, want only add git", report.Operations)
+			if got := p.cachedDiff.Promote; !reflect.DeepEqual(got, []string{"qt6-svg"}) {
+				t.Fatalf("dependency-installed packages before first apply = %v, want [qt6-svg]", got)
 			}
-		} else if len(report.Operations) != 0 {
-			t.Fatalf("status after first apply reported drift: %+v", report.Operations)
+			got := map[plugin.OpKind]string{}
+			for _, op := range report.Operations {
+				got[op.Kind] = op.Target
+			}
+			if got[plugin.OpPromote] != "qt6-svg" || got[plugin.OpAdd] != "git" {
+				t.Fatalf("first plan = %+v, want promote qt6-svg and add git", report.Operations)
+			}
+		} else {
+			if got := p.cachedDiff.Promote; len(got) != 0 {
+				t.Fatalf("dependency-installed after first apply = %v, want none", got)
+			}
+			if len(report.Operations) != 0 {
+				t.Fatalf("status after first apply reported drift: %+v", report.Operations)
+			}
 		}
 
 		applyRunner := runner.NewFake()
 		applyRunner.Respond = func(name string, args []string) (string, string, int, error) {
+			if name == "pacman" && len(args) == 3 && args[0] == "-D" && args[1] == "--asexplicit" && args[2] == "qt6-svg" {
+				qt6Explicit = true
+				_ = os.WriteFile(explicitMarker, []byte("explicit\n"), 0o644)
+			}
 			if name == "pacman" && len(args) == 4 && args[0] == "-S" && args[3] == "git" {
 				gitInstalled = true
 			}
@@ -548,8 +586,17 @@ esac
 			t.Fatalf("Apply #%d: %v", apply, err)
 		}
 		if apply == 1 {
-			if len(applyRunner.Calls) != 1 || !reflect.DeepEqual(applyRunner.Calls[0].Args, []string{"-S", "--needed", "--noconfirm", "git"}) {
-				t.Fatalf("first apply calls = %+v, want pacman -S --needed --noconfirm git", applyRunner.Calls)
+			want := [][]string{
+				{"-D", "--asexplicit", "qt6-svg"},
+				{"-S", "--needed", "--noconfirm", "git"},
+			}
+			if len(applyRunner.Calls) != len(want) {
+				t.Fatalf("first apply calls = %+v, want %v", applyRunner.Calls, want)
+			}
+			for i := range want {
+				if !reflect.DeepEqual(applyRunner.Calls[i].Args, want[i]) {
+					t.Fatalf("call %d = %v, want %v", i, applyRunner.Calls[i].Args, want[i])
+				}
 			}
 		} else if len(applyRunner.Calls) != 0 {
 			t.Fatalf("second apply issued pacman commands: %+v", applyRunner.Calls)
@@ -703,5 +750,69 @@ func TestPendingUpgrades_CommandFailsReturnsError(t *testing.T) {
 	_, err := p.PendingUpgrades(&config.Config{}, f.Runner)
 	if err == nil {
 		t.Fatal("expected error for exit 127")
+	}
+}
+
+func TestApply_SubsetRemovalDoesNotPruneDeclaredDependency(t *testing.T) {
+	stubLookPath(t)
+	planF := runner.NewFake()
+	planF.Respond = func(name string, args []string) (string, string, int, error) {
+		if name == "pacman" && len(args) == 1 {
+			switch args[0] {
+			case "-Qqen":
+				return "neovim\n", "", 0, nil
+			case "-Qq":
+				return "neovim\nqt6-svg\n", "", 0, nil
+			}
+		}
+		return "", "", 0, nil
+	}
+	p := New()
+	p.SetRunner(planF.Runner)
+	cfg := &config.Config{
+		Pacman:   config.Pacman{Packages: []string{"qt6-svg"}},
+		Settings: config.Settings{PruneOrphans: config.PruneOrphansScoped},
+	}
+	st := &state.State{}
+	if err := st.Set("pacman", []string{"neovim", "qt6-svg"}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := p.Plan(cfg, st)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	// User unchecks the promote and keeps only the removal.
+	report.Operations = []plugin.Operation{{Kind: plugin.OpRemove, Target: "neovim"}}
+
+	applyF := runner.NewFake()
+	pruneCalls := 0
+	applyF.Respond = func(name string, args []string) (string, string, int, error) {
+		if name == "pacman" && len(args) == 1 && args[0] == "-Qdtq" {
+			pruneCalls++
+			switch pruneCalls {
+			case 1:
+				return "", "", 0, nil
+			case 2:
+				return "neovim\nqt6-svg\n", "", 0, nil
+			default:
+				return "qt6-svg\n", "", 0, nil
+			}
+		}
+		return "", "", 0, nil
+	}
+	if err := p.Apply(cfg, st, report, applyF.Runner, silentUI()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	var rns *runner.FakeCall
+	for i, c := range applyF.Calls {
+		if len(c.Args) > 0 && c.Args[0] == "-Rns" {
+			rns = &applyF.Calls[i]
+		}
+	}
+	if rns == nil {
+		t.Fatalf("expected a prune, got %+v", applyF.Calls)
+	}
+	if !reflect.DeepEqual(rns.Args, []string{"-Rns", "--noconfirm", "neovim"}) {
+		t.Fatalf("prune argv = %v, want only neovim", rns.Args)
 	}
 }

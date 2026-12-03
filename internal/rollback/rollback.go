@@ -61,11 +61,16 @@ func Dir() string {
 func OpsForReport(pluginName string, cfg *config.Config, r plugin.Report) []Op {
 	var ops []Op
 	for _, op := range r.Operations {
-		// Inverse: an Add becomes a Remove and vice versa.
+		// Inverse: add↔remove, promote→demote.
 		var inverse plugin.OpKind
-		if op.Kind == plugin.OpAdd {
+		switch op.Kind {
+		case plugin.OpAdd:
 			inverse = plugin.OpRemove
-		} else {
+		case plugin.OpRemove:
+			inverse = plugin.OpAdd
+		case plugin.OpPromote:
+			inverse = plugin.OpDemote
+		default:
 			inverse = plugin.OpAdd
 		}
 		ops = append(ops, Op{
@@ -149,7 +154,14 @@ func Write(ops []Op) (string, error) {
 		if keys[i].plugin != keys[j].plugin {
 			return keys[i].plugin < keys[j].plugin
 		}
-		return keys[i].kind < keys[j].kind
+		ri, rj := rollbackRank(keys[i].plugin, keys[i].kind), rollbackRank(keys[j].plugin, keys[j].kind)
+		if ri != rj {
+			return ri < rj
+		}
+		if keys[i].kind != keys[j].kind {
+			return keys[i].kind < keys[j].kind
+		}
+		return keys[i].detail < keys[j].detail
 	})
 
 	for _, k := range keys {
@@ -255,6 +267,23 @@ func pruneOldScripts(dir string) error {
 	return nil
 }
 
+// rollbackRank orders pacman inverses to undo apply in the opposite order:
+// remove packages that were added, reinstall packages that were removed, then
+// demote packages that were promoted.
+func rollbackRank(pluginName string, kind plugin.OpKind) int {
+	if pluginName == "pacman" {
+		switch kind {
+		case plugin.OpRemove:
+			return 0
+		case plugin.OpAdd:
+			return 1
+		case plugin.OpDemote:
+			return 2
+		}
+	}
+	return int(kind)
+}
+
 // command emitters -----------------------------------------------------------
 
 // emitArgs bundles the inputs each per-plugin command emitter needs. It's
@@ -275,6 +304,10 @@ func pacmanCommand(kind plugin.OpKind) func(emitArgs) string {
 			return "sudo pacman -S --needed --noconfirm " + joined
 		case plugin.OpRemove:
 			return "sudo pacman -Rns --noconfirm " + joined
+		case plugin.OpPromote:
+			return "sudo pacman -D --asexplicit " + joined
+		case plugin.OpDemote:
+			return "sudo pacman -D --asdeps " + joined
 		}
 		return ""
 	}

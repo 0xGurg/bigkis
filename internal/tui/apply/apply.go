@@ -30,11 +30,10 @@ import (
 
 // PluginPlan holds the plan result for one plugin in the apply review.
 type PluginPlan struct {
-	Name                string
-	InSync              bool                 // true when the plugin has no changes
-	Report              plugin.Report        // drift operations (add/remove)
-	Upgrades            plugin.UpgradeReport // pending upgrades (OpUpdate only)
-	DependencyInstalled []string             // declared pacman packages already installed as deps
+	Name     string
+	InSync   bool                 // true when the plugin has no changes
+	Report   plugin.Report        // drift operations (add/remove/promote)
+	Upgrades plugin.UpgradeReport // pending upgrades (OpUpdate only)
 }
 
 // checkedOp is a single operation with a checkbox state (Phase 5 selective).
@@ -65,6 +64,10 @@ func (c checkedOp) Prefix() string {
 		return "-"
 	case plugin.OpUpdate:
 		return "↑"
+	case plugin.OpPromote:
+		return "="
+	case plugin.OpDemote:
+		return "~"
 	default:
 		return "+"
 	}
@@ -75,6 +78,10 @@ func (c checkedOp) PrefixStyle() lipgloss.Style {
 		return tui.Theme.Remove
 	case plugin.OpUpdate:
 		return tui.Theme.Warn
+	case plugin.OpPromote:
+		return tui.Theme.Info
+	case plugin.OpDemote:
+		return tui.Theme.Dim
 	default:
 		return tui.Theme.Add
 	}
@@ -127,15 +134,12 @@ type pluginPlanItem struct {
 
 func (p pluginPlanItem) FilterValue() string { return p.plan.Name }
 func (p pluginPlanItem) Title() string {
-	if p.plan.InSync && !p.plan.Upgrades.HasUpgrades() && len(p.plan.DependencyInstalled) == 0 {
+	if p.plan.InSync && !p.plan.Upgrades.HasUpgrades() {
 		return fmt.Sprintf("%-10s %s", p.plan.Name, tui.Theme.Add.Render("in sync"))
 	}
 	var parts []string
 	if !p.plan.InSync {
 		parts = append(parts, fmt.Sprintf("%d changes", len(p.plan.Report.Operations)))
-	}
-	if len(p.plan.DependencyInstalled) > 0 {
-		parts = append(parts, fmt.Sprintf("%d already deps", len(p.plan.DependencyInstalled)))
 	}
 	if p.plan.Upgrades.HasUpgrades() {
 		parts = append(parts, fmt.Sprintf("%d upgrades", len(p.plan.Upgrades.Operations)))
@@ -534,19 +538,22 @@ func (m *applyReviewModel) updateViewport(idx int) {
 	b.WriteString(strings.Repeat("─", 40))
 	b.WriteString("\n\n")
 
-	if p.InSync && !p.Upgrades.HasUpgrades() && len(p.DependencyInstalled) == 0 {
+	if p.InSync && !p.Upgrades.HasUpgrades() {
 		b.WriteString(tui.Theme.Add.Render("in sync — no changes"))
 		m.viewport.SetContent(b.String())
 		m.viewport.GotoTop()
 		return
 	}
 
-	// Group by kind: adds first, then removes, then upgrades
-	var adds, removes, upgrades []plugin.Operation
+	// Group by kind: adds, promotes, removes, then upgrades.
+	var adds, promotes, removes, upgrades []plugin.Operation
 	for _, op := range p.Report.Operations {
-		if op.Kind == plugin.OpAdd {
+		switch op.Kind {
+		case plugin.OpAdd:
 			adds = append(adds, op)
-		} else {
+		case plugin.OpPromote:
+			promotes = append(promotes, op)
+		default:
 			removes = append(removes, op)
 		}
 	}
@@ -556,6 +563,21 @@ func (m *applyReviewModel) updateViewport(idx int) {
 		b.WriteString(tui.Theme.Add.Render("+ adds"))
 		b.WriteString("\n")
 		for _, op := range adds {
+			label := op.Target
+			if op.Detail != "" {
+				label = fmt.Sprintf("%s (%s)", op.Target, op.Detail)
+			}
+			b.WriteString("  ")
+			b.WriteString(label)
+			b.WriteString("\n")
+		}
+		b.WriteString("\n")
+	}
+
+	if len(promotes) > 0 {
+		b.WriteString(tui.Theme.Info.Render("= promotes"))
+		b.WriteString("\n")
+		for _, op := range promotes {
 			label := op.Target
 			if op.Detail != "" {
 				label = fmt.Sprintf("%s (%s)", op.Target, op.Detail)
@@ -582,17 +604,6 @@ func (m *applyReviewModel) updateViewport(idx int) {
 		b.WriteString("\n")
 	}
 
-	if len(p.DependencyInstalled) > 0 {
-		b.WriteString(tui.Theme.Dim.Render("already installed as dependency"))
-		b.WriteString("\n")
-		for _, name := range p.DependencyInstalled {
-			b.WriteString("  ")
-			b.WriteString(name)
-			b.WriteString("\n")
-		}
-		b.WriteString("\n")
-	}
-
 	if len(upgrades) > 0 {
 		b.WriteString(tui.Theme.Warn.Render("↑ upgrades"))
 		b.WriteString("\n")
@@ -612,37 +623,7 @@ func (m *applyReviewModel) updateViewport(idx int) {
 }
 
 func (m *applyReviewModel) selectiveRightView() string {
-	if len(m.plans) == 0 {
-		return m.opList.View()
-	}
-	idx := m.list.Index()
-	if idx < 0 || idx >= len(m.plans) {
-		return m.opList.View()
-	}
-	note := dependencyInstalledView(m.plans[idx])
-	listView := m.opList.View()
-	if note == "" {
-		return listView
-	}
-	if strings.TrimSpace(listView) == "" {
-		return note
-	}
-	return note + "\n\n" + listView
-}
-
-func dependencyInstalledView(p PluginPlan) string {
-	if len(p.DependencyInstalled) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString(tui.Theme.Dim.Render("already installed as dependency"))
-	b.WriteString("\n")
-	for _, name := range p.DependencyInstalled {
-		b.WriteString("  ")
-		b.WriteString(name)
-		b.WriteString("\n")
-	}
-	return b.String()
+	return m.opList.View()
 }
 
 func (m *applyReviewModel) updateList(msg tea.Msg) tea.Cmd {
