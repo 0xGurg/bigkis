@@ -45,6 +45,7 @@ bigkis status --exit-on-drift    # exit 3 when drift detected (CI-friendly)
 bigkis apply --dry-run           # show upgrades + install/remove preview (no changes)
 bigkis apply --json              # emit machine-readable plan; exit 3 on drift (no upgrade list)
 sudo bigkis apply                # upgrade packages, then converge; write state
+sudo bigkis apply --verbose      # same, with full command output in the progress view
 sudo bigkis apply --no-upgrade   # skip upgrades (presence-only, like v0.4)
 sudo bigkis apply --yes --quiet  # skip the prompt, suppress info logs
 
