@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"os/exec"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/urfave/cli/v2"
 
@@ -756,19 +758,100 @@ func runApply(c *cli.Context) error {
 		r:              r,
 		u:              u,
 	}
-	if usedReviewTUI && canUseProgressTUI() {
-		return runApplyProgress(c, run)
+	if usedReviewTUI {
+		if ok, reason := canUseProgressTUI(run); ok {
+			return runApplyProgress(c, run)
+		} else if reason != "" {
+			u.Dim("progress TUI disabled: %s", reason)
+		}
 	}
 	return executeApply(run, nil)
 }
 
-// canUseProgressTUI avoids taking over stdin for sudo's password prompt. The
-// progress screen is safe only when apply already has the privileges it needs.
-func canUseProgressTUI() bool {
-	if os.Geteuid() == 0 {
-		return true
+// canUseProgressTUI avoids taking over stdin for sudo's password prompt. AUR
+// helpers run as the invoking user and may need sudo during apply, so keep
+// Bubble Tea out of the way whenever an AUR install or upgrade is pending.
+// The upgrade probe runs after plan review to minimize the stale-report window.
+func canUseProgressTUI(run applyRun) (bool, string) {
+	if hasAURApplyStage(run) {
+		return false, "an AUR install/removal may request sudo, so the helper can read your password"
 	}
-	return exec.Command("sudo", "-n", "true").Run() == nil
+
+	euid := os.Geteuid()
+	sudoAvailable := false
+	if euid != 0 {
+		sudoAvailable = exec.Command("sudo", "-n", "true").Run() == nil
+	}
+	if euid != 0 && !sudoAvailable {
+		return false, "sudo is not already authorized for non-interactive use"
+	}
+
+	// Recheck after the review screen so newly available upgrades don't trigger
+	// sudo while Bubble Tea owns the terminal. This is intentionally separate
+	// from the earlier review probe, which may be stale after user interaction.
+	var aurPending bool
+	var aurProbeErr error
+	if !run.noUpgrade && hasAURUpgradePlugin(run.upgradePlugins) {
+		aurPending, aurProbeErr = pendingAURUpgrades(run)
+	}
+	reason := progressTUIReason(run, aurPending, aurProbeErr, euid, sudoAvailable)
+	return reason == "", reason
+}
+
+func pendingAURUpgrades(run applyRun) (bool, error) {
+	for _, p := range run.upgradePlugins {
+		if p.Name() != config.PluginAUR {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		r := runner.New(false)
+		r.Context = ctx
+		r.Stdout = io.Discard
+		r.Stderr = io.Discard
+		report, err := p.PendingUpgrades(run.cfg, r)
+		if err != nil {
+			return false, err
+		}
+		return report.HasUpgrades(), nil
+	}
+	return false, nil
+}
+
+func hasAURUpgradePlugin(plugins []plugin.Plugin) bool {
+	for _, p := range plugins {
+		if p.Name() == config.PluginAUR {
+			return true
+		}
+	}
+	return false
+}
+
+func progressTUIReason(run applyRun, aurPending bool, aurProbeErr error, euid int, sudoAvailable bool) string {
+	if hasAURApplyStage(run) {
+		return "an AUR install/removal may request sudo, so the helper can read your password"
+	}
+	if !run.noUpgrade && hasAURUpgradePlugin(run.upgradePlugins) {
+		if aurProbeErr != nil {
+			return fmt.Sprintf("could not check AUR upgrades (%v); running without the progress screen", aurProbeErr)
+		}
+		if aurPending {
+			return "AUR upgrades may request sudo, so the helper can read your password"
+		}
+	}
+	if euid != 0 && !sudoAvailable {
+		return "sudo is not already authorized for non-interactive use"
+	}
+	return ""
+}
+
+func hasAURApplyStage(run applyRun) bool {
+	for _, s := range run.plan.stages {
+		if s.Plugin.Name() == config.PluginAUR {
+			return true
+		}
+	}
+	return false
 }
 
 func hasNonPacmanStages(stages []stage) bool {

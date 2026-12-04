@@ -4,6 +4,7 @@ package runner
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -23,10 +24,11 @@ type Hook func(spec Spec) (stdout, stderr string, exitCode int, err error)
 
 // Runner executes external commands.
 type Runner struct {
-	DryRun bool
-	Stdout io.Writer
-	Stderr io.Writer
-	Hook   Hook
+	DryRun  bool
+	Stdout  io.Writer
+	Stderr  io.Writer
+	Hook    Hook
+	Context context.Context
 }
 
 func New(dryRun bool) *Runner {
@@ -93,7 +95,7 @@ func (r *Runner) Run(spec Spec) (Result, error) {
 		args = append([]string{"-E", spec.Name}, spec.Args...)
 	}
 
-	cmd := exec.Command(name, args...)
+	cmd := r.command(name, args...)
 
 	env := os.Environ()
 	for k, v := range spec.Env {
@@ -164,7 +166,7 @@ func (r *Runner) Capture(name string, args ...string) (string, error) {
 		}
 		return out, nil
 	}
-	cmd := exec.Command(name, args...)
+	cmd := r.command(name, args...)
 	var out, errb bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &errb
@@ -172,6 +174,13 @@ func (r *Runner) Capture(name string, args ...string) (string, error) {
 		return out.String(), fmt.Errorf("%s %s: %w: %s", name, strings.Join(args, " "), err, strings.TrimSpace(errb.String()))
 	}
 	return out.String(), nil
+}
+
+func (r *Runner) command(name string, args ...string) *exec.Cmd {
+	if r.Context != nil {
+		return exec.CommandContext(r.Context, name, args...)
+	}
+	return exec.Command(name, args...)
 }
 
 // LookPath is the function HasCommand uses to test binary availability.

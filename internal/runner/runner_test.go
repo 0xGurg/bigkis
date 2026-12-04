@@ -2,11 +2,14 @@ package runner
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestIsExitCode_FakeMatchesAndDoesNotMatch(t *testing.T) {
@@ -79,6 +82,20 @@ func TestRun_DryRunPrintsFormattedCommand(t *testing.T) {
 	got := out.String()
 	if !strings.Contains(got, "[dry-run] sudo -E pacman -S git") {
 		t.Fatalf("dry-run output = %q", got)
+	}
+}
+
+func TestRun_ContextCancelsCommand(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+
+	r := New(false)
+	r.Context = ctx
+	r.Stdout = io.Discard
+	r.Stderr = io.Discard
+	_, err := r.Run(Spec{Name: "sh", Args: []string{"-c", "while :; do :; done"}})
+	if err == nil {
+		t.Fatal("expected the context to cancel the command")
 	}
 }
 
