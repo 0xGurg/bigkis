@@ -43,7 +43,8 @@ func (ps PluginStatus) HasUpgrades() bool { return ps.Available && ps.Upgrades.H
 
 type statusKeyMap struct {
 	tui.CommonKeymap
-	Apply key.Binding // a — suggest apply, exit
+	Apply  key.Binding // a — suggest apply, exit
+	Detail key.Binding // tab — focus detail
 }
 
 var defaultStatusKeyMap = statusKeyMap{
@@ -51,6 +52,10 @@ var defaultStatusKeyMap = statusKeyMap{
 	Apply: key.NewBinding(
 		key.WithKeys("a"),
 		key.WithHelp("a", "suggest apply"),
+	),
+	Detail: key.NewBinding(
+		key.WithKeys("tab"),
+		key.WithHelp("tab", "detail"),
 	),
 }
 
@@ -107,6 +112,7 @@ type statusDashboardModel struct {
 	done           bool
 	cancelled      bool
 	applyRequested bool
+	detailFocused  bool
 
 	width  int
 	height int
@@ -168,12 +174,51 @@ func (m *statusDashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		oldWidth := m.viewport.Width
+		offset := m.viewport.YOffset
 		m.width = msg.Width
 		m.height = msg.Height
 		m.resizePanes()
+		if m.viewport.Width != oldWidth {
+			idx := m.pluginIndex(m.selectedPluginName())
+			if idx >= 0 {
+				m.updateViewport(idx)
+				m.viewport.SetYOffset(offset)
+			}
+		}
 		return m, nil
 
 	case tea.KeyMsg:
+		if msg.String() == "ctrl+c" {
+			m.done = true
+			m.cancelled = true
+			return m, tea.Quit
+		}
+		if m.list.SettingFilter() || (m.list.IsFiltered() && msg.String() == "esc") {
+			before := m.selectedPluginName()
+			cmd := m.updateList(msg)
+			m.syncDetail(before)
+			return m, cmd
+		}
+		if key.Matches(msg, m.keymap.Detail) {
+			m.detailFocused = !m.detailFocused
+			return m, nil
+		}
+		if key.Matches(msg, m.list.KeyMap.Filter) {
+			before := m.selectedPluginName()
+			cmd := m.updateList(msg)
+			m.syncDetail(before)
+			return m, cmd
+		}
+		if key.Matches(msg, m.keymap.Back) {
+			if m.detailFocused {
+				m.detailFocused = false
+				return m, nil
+			}
+			m.done = true
+			m.cancelled = true
+			return m, tea.Quit
+		}
 		if key.Matches(msg, m.keymap.Quit) {
 			m.done = true
 			m.cancelled = true
@@ -184,13 +229,21 @@ func (m *statusDashboardModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.applyRequested = true
 			return m, tea.Quit
 		}
+		if m.detailFocused {
+			var cmd tea.Cmd
+			m.viewport, cmd = m.viewport.Update(msg)
+			return m, cmd
+		}
 		// Delegate to list (up/down navigation)
+		before := m.selectedPluginName()
 		cmd := m.updateList(msg)
-		m.updateViewport(m.list.Index())
+		m.syncDetail(before)
 		return m, cmd
 
 	default:
+		before := m.selectedPluginName()
 		cmd := m.updateList(msg)
+		m.syncDetail(before)
 		return m, cmd
 	}
 }
@@ -209,26 +262,61 @@ func (m *statusDashboardModel) View() string {
 
 	listView := m.list.View()
 	viewportView := m.viewport.View()
+	pluginTitle := "Plugins"
+	if m.list.SettingFilter() || m.list.FilterValue() != "" {
+		pluginTitle += "  /" + tui.Truncate(m.list.FilterValue(), max(1, listWidth-12))
+	}
 
 	var content string
 	if tui.Narrow(m.width) {
-		content = tui.Theme.Border.Width(max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render("Plugins")+"\n"+listView) + "\n" +
-			tui.Theme.Border.Width(max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render("Detail")+"\n"+viewportView)
+		content = m.paneStyle(!m.detailFocused, max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render(pluginTitle)+"\n"+listView) + "\n" +
+			m.paneStyle(m.detailFocused, max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render(detailTitle(m.detailFocused))+"\n"+viewportView)
 	} else {
 		content = lipgloss.JoinHorizontal(lipgloss.Top,
-			tui.Theme.FocusedBorder.Width(listWidth).Render(tui.Theme.PaneTitle.Render("Plugins")+"\n"+listView),
-			tui.Theme.Border.Width(rightWidth).Render(tui.Theme.PaneTitle.Render("Detail")+"\n"+viewportView))
+			m.paneStyle(!m.detailFocused, listWidth).Render(tui.Theme.PaneTitle.Render(pluginTitle)+"\n"+listView),
+			m.paneStyle(m.detailFocused, rightWidth).Render(tui.Theme.PaneTitle.Render(detailTitle(m.detailFocused))+"\n"+viewportView))
 	}
 
 	// Footer with key hints
-	footer := components.NewHelpBar(
-		components.HelpBinding{Key: "↑↓", Desc: "navigate"},
-		components.HelpBinding{Key: "/", Desc: "filter"},
-		components.HelpBinding{Key: "a", Desc: "suggest apply"},
-		components.HelpBinding{Key: "q", Desc: "quit"},
-	).ViewWidth(m.width)
+	help := []components.HelpBinding{
+		{Key: "↑↓", Desc: "navigate"}, {Key: "/", Desc: "filter"},
+		{Key: "tab", Desc: "detail"}, {Key: "a", Desc: "suggest apply"}, {Key: "q", Desc: "quit"},
+	}
+	if m.width >= 68 && m.width <= 72 {
+		help = []components.HelpBinding{
+			{Key: "↑↓", Desc: "move"}, {Key: "/", Desc: "filter"},
+			{Key: "tab", Desc: "detail"}, {Key: "a", Desc: "apply"}, {Key: "q", Desc: "quit"},
+		}
+	}
+	footer := components.NewHelpBar(help...).ViewWidth(m.width)
 
-	return statusBar + "\n" + content + "\n" + footer
+	return fitStatusHeight(statusBar+"\n"+content+"\n"+footer, m.height)
+}
+
+func fitStatusHeight(rendered string, height int) string {
+	if height <= 0 {
+		return rendered
+	}
+	lines := strings.Split(rendered, "\n")
+	if len(lines) <= height {
+		return rendered
+	}
+	switch height {
+	case 1:
+		return lines[0]
+	case 2:
+		return lines[0] + "\n" + lines[len(lines)-1]
+	}
+	out := append([]string{}, lines[:height-2]...)
+	out = append(out, "…", lines[len(lines)-1])
+	return strings.Join(out, "\n")
+}
+
+func detailTitle(focused bool) string {
+	if focused {
+		return "Detail [focus]"
+	}
+	return "Detail"
 }
 
 // ──────────────────────────────────────────────
@@ -239,7 +327,12 @@ func (m *statusDashboardModel) statusBarView() string {
 	var changes int
 	changedPlugins := 0
 	var totalUpgrades int
+	unavailable := 0
 	for _, ps := range m.plugins {
+		if !ps.Available {
+			unavailable++
+			continue
+		}
 		if ps.HasChanges() {
 			changedPlugins++
 			changes += len(ps.Report.Operations)
@@ -250,8 +343,10 @@ func (m *statusDashboardModel) statusBarView() string {
 	configPart := fmt.Sprintf("config: %s", tui.Truncate(m.configPath, max(20, m.width-28)))
 	driftPart := fmt.Sprintf("drift: %d changes across %d %s", changes, changedPlugins,
 		plural(changedPlugins, "plugin", "plugins"))
-	if changes == 0 {
+	if changes == 0 && unavailable == 0 {
 		driftPart = "drift: in sync"
+	} else if changes == 0 && unavailable > 0 {
+		driftPart = fmt.Sprintf("drift: %d unavailable", unavailable)
 	}
 
 	var parts []string
@@ -260,6 +355,9 @@ func (m *statusDashboardModel) statusBarView() string {
 	parts = append(parts, tui.Theme.Chip.Render(driftPart))
 	if totalUpgrades > 0 {
 		parts = append(parts, tui.Theme.Chip.Render(fmt.Sprintf("%d upgrades available", totalUpgrades)))
+	}
+	if unavailable > 0 && changes > 0 {
+		parts = append(parts, tui.Theme.Error.Render(fmt.Sprintf("%d unavailable", unavailable)))
 	}
 
 	chipWidth := max(1, m.width-lipgloss.Width(parts[0])-1)
@@ -306,6 +404,18 @@ func (m *statusDashboardModel) updateViewport(idx int) {
 		m.viewport.SetContent(b.String())
 		m.viewport.GotoTop()
 		return
+	}
+
+	var summary []string
+	if ps.HasChanges() {
+		summary = append(summary, fmt.Sprintf("%d changes", len(ps.Report.Operations)))
+	}
+	if ps.HasUpgrades() {
+		summary = append(summary, fmt.Sprintf("%d upgrades", len(ps.Upgrades.Operations)))
+	}
+	if len(summary) > 0 && m.viewport.Width >= 45 {
+		b.WriteString(tui.Theme.Chip.Render(strings.Join(summary, " · ")))
+		b.WriteString("\n\n")
 	}
 
 	// Group by kind: adds, promotes, removes, then upgrades.
@@ -377,6 +487,44 @@ func (m *statusDashboardModel) updateViewport(idx int) {
 	m.viewport.GotoTop()
 }
 
+func (m *statusDashboardModel) selectedPluginName() string {
+	item, ok := m.list.SelectedItem().(pluginItem)
+	if !ok {
+		return ""
+	}
+	return item.status.Name
+}
+
+func (m *statusDashboardModel) paneStyle(focused bool, width int) lipgloss.Style {
+	if focused {
+		return tui.Theme.FocusedBorder.Width(width)
+	}
+	return tui.Theme.Border.Width(width)
+}
+
+func (m *statusDashboardModel) pluginIndex(name string) int {
+	for i, ps := range m.plugins {
+		if ps.Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *statusDashboardModel) syncDetail(previous string) {
+	name := m.selectedPluginName()
+	if name == previous && name != "" {
+		return
+	}
+	idx := m.pluginIndex(name)
+	if idx < 0 {
+		m.viewport.SetContent("")
+		m.viewport.GotoTop()
+		return
+	}
+	m.updateViewport(idx)
+}
+
 func operationRow(op plugin.Operation, label string, width int) string {
 	style := tui.Theme.Add
 	prefix := "+"
@@ -406,7 +554,7 @@ func (m *statusDashboardModel) updateList(msg tea.Msg) tea.Cmd {
 func (m *statusDashboardModel) resizePanes() {
 	if tui.Narrow(m.width) {
 		w := max(12, m.width-4)
-		available := max(6, m.height-11)
+		available := max(4, m.height-15)
 		h := available / 2
 		m.list.SetWidth(w)
 		m.list.SetHeight(h)

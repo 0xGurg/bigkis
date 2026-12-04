@@ -98,6 +98,7 @@ type applyReviewKeyMap struct {
 	ToggleAll key.Binding // A — toggle all ops in current plugin (Phase 5)
 	Proceed   key.Binding // enter — proceed with checked subset (Phase 5)
 	TabFocus  key.Binding // tab — switch focus between panes (Phase 5)
+	Detail    key.Binding // tab — focus detail in read-only mode
 }
 
 var defaultApplyReviewKeyMap = applyReviewKeyMap{
@@ -121,6 +122,10 @@ var defaultApplyReviewKeyMap = applyReviewKeyMap{
 	TabFocus: key.NewBinding(
 		key.WithKeys("tab"),
 		key.WithHelp("tab", "switch"),
+	),
+	Detail: key.NewBinding(
+		key.WithKeys("tab"),
+		key.WithHelp("tab", "detail"),
 	),
 }
 
@@ -174,9 +179,9 @@ type applyReviewModel struct {
 	cancelled bool
 	confirmed bool
 
-	confirm components.ConfirmBar
-	width   int
-	height  int
+	width         int
+	height        int
+	detailFocused bool
 
 	// Phase 5: selective apply
 	selective     bool                        // true when --select is passed
@@ -224,7 +229,6 @@ func NewApplyReview(configPath string, plans []PluginPlan, dryRun bool, willUpgr
 		configPath:  configPath,
 		dryRun:      dryRun,
 		willUpgrade: willUpgrade,
-		confirm:     components.NewConfirmBar("proceed to apply changes?", false),
 		selective:   selective,
 	}
 
@@ -241,6 +245,7 @@ func NewApplyReview(configPath string, plans []PluginPlan, dryRun bool, willUpgr
 		m.opList.SetShowStatusBar(false)
 		m.opList.SetShowHelp(false)
 		m.opList.SetShowFilter(false)
+		m.opList.SetFilteringEnabled(false)
 		m.opList.SetShowPagination(false)
 
 		// Build from first plugin
@@ -286,17 +291,49 @@ func (m *applyReviewModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
+		oldWidth := m.viewport.Width
+		offset := m.viewport.YOffset
 		m.width = msg.Width
 		m.height = msg.Height
 		m.resizePanes()
+		if !m.selective && m.viewport.Width != oldWidth {
+			m.updateViewport(m.planIndex(m.selectedPlanName()))
+			m.viewport.SetYOffset(offset)
+		}
 		return m, nil
 
 	case tea.KeyMsg:
+		if msg.String() == "ctrl+c" {
+			m.done = true
+			m.cancelled = true
+			return m, tea.Quit
+		}
+		if m.list.SettingFilter() || (m.list.IsFiltered() && msg.String() == "esc") {
+			before := m.selectedPlanName()
+			cmd := m.updateList(msg)
+			m.syncSelectedPlan(before)
+			return m, cmd
+		}
+		if key.Matches(msg, m.keymap.Back) {
+			if m.detailFocused {
+				m.detailFocused = false
+				return m, nil
+			}
+			m.done = true
+			m.cancelled = true
+			return m, tea.Quit
+		}
 		// Quit — always available
 		if key.Matches(msg, m.keymap.Quit) {
 			m.done = true
 			m.cancelled = true
 			return m, tea.Quit
+		}
+		if key.Matches(msg, m.list.KeyMap.Filter) {
+			before := m.selectedPlanName()
+			cmd := m.updateList(msg)
+			m.syncSelectedPlan(before)
+			return m, cmd
 		}
 
 		if m.selective {
@@ -309,14 +346,31 @@ func (m *applyReviewModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.confirmed = true
 			return m, tea.Quit
 		}
+		if key.Matches(msg, m.keymap.Detail) {
+			m.detailFocused = !m.detailFocused
+			return m, nil
+		}
+		if m.detailFocused {
+			var cmd tea.Cmd
+			m.viewport, cmd = m.viewport.Update(msg)
+			return m, cmd
+		}
 
 		// Delegate navigation to list
+		before := m.selectedPlanName()
 		cmd := m.updateList(msg)
-		m.updateViewport(m.list.Index())
+		m.syncSelectedPlan(before)
 		return m, cmd
 
 	default:
+		if m.selective && m.focusRight {
+			var cmd tea.Cmd
+			m.opList, cmd = m.opList.Update(msg)
+			return m, cmd
+		}
+		before := m.selectedPlanName()
 		cmd := m.updateList(msg)
+		m.syncSelectedPlan(before)
 		return m, cmd
 	}
 }
@@ -338,9 +392,12 @@ func (m *applyReviewModel) updateSelective(msg tea.KeyMsg) (tea.Model, tea.Cmd) 
 			if idx < 0 || idx >= len(m.opItems) {
 				return m, nil
 			}
+			pluginIdx := m.planIndex(m.selectedPlanName())
+			if pluginIdx < 0 {
+				return m, nil
+			}
 			m.opItems[idx].checked = !m.opItems[idx].checked
 			// Persist to checkedOps
-			pluginIdx := m.list.Index()
 			op := m.opItems[idx].op
 			key := opKey(op)
 			if m.checkedOps[pluginIdx] == nil {
@@ -353,7 +410,10 @@ func (m *applyReviewModel) updateSelective(msg tea.KeyMsg) (tea.Model, tea.Cmd) 
 		case key.Matches(msg, m.keymap.ToggleAll):
 			// A: toggle all ops in current plugin
 			allChecked := m.currentPluginOpsChecked()
-			pluginIdx := m.list.Index()
+			pluginIdx := m.planIndex(m.selectedPlanName())
+			if pluginIdx < 0 {
+				return m, nil
+			}
 			for i := range m.opItems {
 				m.opItems[i].checked = !allChecked
 			}
@@ -368,15 +428,7 @@ func (m *applyReviewModel) updateSelective(msg tea.KeyMsg) (tea.Model, tea.Cmd) 
 			return m, nil
 
 		case key.Matches(msg, m.keymap.Proceed):
-			// Enter: proceed with checked subset
-			if !m.hasAnyChecked() {
-				m.statusMessage = "nothing selected — use space to toggle operations"
-				return m, nil
-			}
-			m.buildFilteredPlans()
-			m.done = true
-			m.confirmed = true
-			return m, tea.Quit
+			return m.proceedSelective()
 
 		default:
 			// Delegate navigation to op list
@@ -388,17 +440,33 @@ func (m *applyReviewModel) updateSelective(msg tea.KeyMsg) (tea.Model, tea.Cmd) 
 
 	// ── Left pane (plugin list) focused ──
 	// Ignore right-pane-only keys
-	if key.Matches(msg, m.keymap.Toggle) || key.Matches(msg, m.keymap.ToggleAll) || key.Matches(msg, m.keymap.Proceed) {
+	if key.Matches(msg, m.keymap.Proceed) {
+		return m.proceedSelective()
+	}
+	if key.Matches(msg, m.keymap.Toggle) || key.Matches(msg, m.keymap.ToggleAll) {
 		return m, nil
 	}
-	oldIdx := m.list.Index()
+	oldName := m.selectedPlanName()
 	cmd := m.updateList(msg)
-	newIdx := m.list.Index()
-	if oldIdx != newIdx {
-		m.rebuildOpItemsForPlugin(newIdx)
-		m.updateViewport(newIdx)
+	if oldName != m.selectedPlanName() {
+		m.syncSelectedPlan(oldName)
 	}
 	return m, cmd
+}
+
+func (m *applyReviewModel) proceedSelective() (tea.Model, tea.Cmd) {
+	if !m.hasAnyChecked() && !m.hasUpgrades() {
+		if _, total := m.selectionCounts(); total == 0 {
+			m.statusMessage = "no selectable changes — press q to quit"
+		} else {
+			m.statusMessage = "nothing selected — select a change first"
+		}
+		return m, nil
+	}
+	m.buildFilteredPlans()
+	m.done = true
+	m.confirmed = true
+	return m, tea.Quit
 }
 
 func (m *applyReviewModel) View() string {
@@ -415,6 +483,10 @@ func (m *applyReviewModel) View() string {
 	rightWidth := m.width - listWidth - 4
 
 	listView := m.list.View()
+	pluginTitle := "Plugins"
+	if m.list.SettingFilter() || m.list.FilterValue() != "" {
+		pluginTitle += "  /" + tui.Truncate(m.list.FilterValue(), max(1, listWidth-12))
+	}
 
 	var rightView string
 	if m.selective {
@@ -424,46 +496,103 @@ func (m *applyReviewModel) View() string {
 	}
 
 	var content string
-	leftFrame, rightFrame := tui.Theme.FocusedBorder, tui.Theme.Border
-	if m.selective && m.focusRight {
-		leftFrame, rightFrame = tui.Theme.Border, tui.Theme.FocusedBorder
+	rightFocused := (m.selective && m.focusRight) || (!m.selective && m.detailFocused)
+	leftFrame, rightFrame := tui.Theme.Border, tui.Theme.Border
+	if !rightFocused {
+		leftFrame = tui.Theme.FocusedBorder
+	} else {
+		rightFrame = tui.Theme.FocusedBorder
 	}
 	if tui.Narrow(m.width) {
-		content = leftFrame.Width(max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render("Plugins")+"\n"+listView) + "\n" +
-			rightFrame.Width(max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render(m.rightPaneTitle())+"\n"+rightView)
+		content = leftFrame.Width(max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render(m.paneTitle(pluginTitle, !rightFocused))+"\n"+listView) + "\n" +
+			rightFrame.Width(max(12, m.width-2)).Render(tui.Theme.PaneTitle.Render(m.paneTitle(m.rightPaneTitle(), rightFocused))+"\n"+rightView)
 	} else {
 		content = lipgloss.JoinHorizontal(lipgloss.Top,
-			leftFrame.Width(listWidth).Render(tui.Theme.PaneTitle.Render("Plugins")+"\n"+listView),
-			rightFrame.Width(rightWidth).Render(tui.Theme.PaneTitle.Render(m.rightPaneTitle())+"\n"+rightView))
+			leftFrame.Width(listWidth).Render(tui.Theme.PaneTitle.Render(m.paneTitle(pluginTitle, !rightFocused))+"\n"+listView),
+			rightFrame.Width(rightWidth).Render(tui.Theme.PaneTitle.Render(m.paneTitle(m.rightPaneTitle(), rightFocused))+"\n"+rightView))
 	}
 
 	// Footer
 	var footer string
 	if m.selective {
-		footer = components.NewHelpBar(
-			components.HelpBinding{Key: "space", Desc: "toggle"},
-			components.HelpBinding{Key: "A", Desc: "all"},
-			components.HelpBinding{Key: "tab", Desc: "switch"},
-			components.HelpBinding{Key: "enter", Desc: "proceed"},
-			components.HelpBinding{Key: "q", Desc: "abort"},
-		).ViewWidth(m.width)
-	} else {
-		footer = m.confirm.View()
-		if footer == "" {
-			footer = components.NewHelpBar(
-				components.HelpBinding{Key: "y", Desc: "confirm"},
-				components.HelpBinding{Key: "q", Desc: "abort"},
-				components.HelpBinding{Key: "↑↓", Desc: "navigate"},
-			).ViewWidth(m.width)
+		selected, total := m.selectionCounts()
+		enter := "proceed"
+		if selected == 0 && total == 0 && !m.hasUpgrades() {
+			enter = "no changes"
+		} else if selected == 0 && total > 0 && !m.hasUpgrades() {
+			enter = "select first"
+		} else if selected == 0 && m.hasUpgrades() {
+			enter = "confirm upgrades"
 		}
+		help := []components.HelpBinding{
+			{Key: "space", Desc: "toggle"},
+			{Key: "A", Desc: "all"},
+			{Key: "tab", Desc: "switch"},
+			{Key: "enter", Desc: enter},
+			{Key: "q", Desc: "abort"},
+		}
+		if tui.Narrow(m.width) {
+			help = []components.HelpBinding{
+				{Key: "space", Desc: "toggle"},
+				{Key: "tab", Desc: "switch"},
+				{Key: "enter", Desc: enter},
+				{Key: "q", Desc: "abort"},
+			}
+		}
+		if m.width >= 68 && m.width <= 72 {
+			help = []components.HelpBinding{
+				{Key: "space", Desc: "toggle"}, {Key: "tab", Desc: "focus"},
+				{Key: "enter", Desc: enter}, {Key: "q", Desc: "quit"},
+			}
+		}
+		footer = components.NewHelpBar(help...).ViewWidth(m.width)
+	} else {
+		help := []components.HelpBinding{
+			components.HelpBinding{Key: "y", Desc: "confirm"},
+			components.HelpBinding{Key: "q", Desc: "abort"},
+			components.HelpBinding{Key: "tab", Desc: "detail"},
+			components.HelpBinding{Key: "↑↓", Desc: "navigate"},
+		}
+		if m.width >= 68 && m.width <= 72 {
+			help = []components.HelpBinding{
+				{Key: "y", Desc: "yes"}, {Key: "q", Desc: "quit"},
+				{Key: "tab", Desc: "detail"}, {Key: "↑↓", Desc: "move"},
+			}
+		}
+		footer = components.NewHelpBar(help...).ViewWidth(m.width)
 	}
 
 	status := ""
+	if m.selective && m.statusMessage == "" {
+		selected, _ := m.selectionCounts()
+		if selected == 0 && m.hasUpgrades() {
+			status = "\n" + tui.Theme.Dim.Render(tui.Truncate("upgrades will run (0 selected)", max(1, m.width-4)))
+		}
+	}
 	if m.statusMessage != "" {
 		status = "\n" + tui.Theme.Warn.Render(m.statusMessage)
 	}
 
-	return header + "\n" + content + "\n\n" + footer + status
+	return fitHeight(header+"\n"+content+"\n\n"+footer+status, m.height)
+}
+
+func fitHeight(rendered string, height int) string {
+	if height <= 0 {
+		return rendered
+	}
+	lines := strings.Split(rendered, "\n")
+	if len(lines) <= height {
+		return rendered
+	}
+	switch height {
+	case 1:
+		return lines[0]
+	case 2:
+		return lines[0] + "\n" + lines[len(lines)-1]
+	}
+	out := append([]string{}, lines[:height-2]...)
+	out = append(out, "…", lines[len(lines)-1])
+	return strings.Join(out, "\n")
 }
 
 // ──────────────────────────────────────────────
@@ -511,7 +640,14 @@ func (m *applyReviewModel) headerView() string {
 		}
 	}
 	if m.selective {
-		summary += " " + tui.Theme.Chip.Render("SELECTIVE")
+		selected, total := m.selectionCounts()
+		if selected == 0 && m.hasUpgrades() {
+			summary = tui.Theme.Chip.Render(fmt.Sprintf("%d/%d selected", selected, total)) +
+				" " + summary + " " + tui.Theme.Warn.Render("upgrades will run")
+		} else {
+			summary = tui.Theme.Chip.Render(fmt.Sprintf("%d/%d selected", selected, total)) +
+				" " + summary + " " + tui.Theme.Chip.Render("SELECTIVE")
+		}
 	}
 
 	return fmt.Sprintf("%s\n%s\n%s", title, configInfo, tui.Truncate(summary, max(1, m.width)))
@@ -519,9 +655,21 @@ func (m *applyReviewModel) headerView() string {
 
 func (m *applyReviewModel) rightPaneTitle() string {
 	if m.selective {
+		if n := m.selectedUpgradeCount(); n > 0 {
+			viewLines := lipgloss.Height(strings.TrimRight(m.opList.View(), " \n"))
+			hidden := max(0, n-max(0, m.opList.Height()-viewLines-1))
+			return fmt.Sprintf("Operations · %d upgrades (run separately; %d hidden)", n, hidden)
+		}
 		return "Operations"
 	}
 	return "Plan detail"
+}
+
+func (m *applyReviewModel) paneTitle(title string, focused bool) string {
+	if focused {
+		return title + " [focus]"
+	}
+	return title
 }
 
 func (m *applyReviewModel) updateViewport(idx int) {
@@ -560,7 +708,7 @@ func (m *applyReviewModel) updateViewport(idx int) {
 	upgrades = append(upgrades, p.Upgrades.Operations...)
 
 	if len(adds) > 0 {
-		b.WriteString(tui.Theme.Add.Render("+ adds"))
+		b.WriteString(tui.Theme.Add.Render(fmt.Sprintf("+ adds (%d)", len(adds))))
 		b.WriteString("\n")
 		for _, op := range adds {
 			label := op.Target
@@ -575,7 +723,7 @@ func (m *applyReviewModel) updateViewport(idx int) {
 	}
 
 	if len(promotes) > 0 {
-		b.WriteString(tui.Theme.Info.Render("= promotes"))
+		b.WriteString(tui.Theme.Info.Render(fmt.Sprintf("= promotes (%d)", len(promotes))))
 		b.WriteString("\n")
 		for _, op := range promotes {
 			label := op.Target
@@ -590,7 +738,7 @@ func (m *applyReviewModel) updateViewport(idx int) {
 	}
 
 	if len(removes) > 0 {
-		b.WriteString(tui.Theme.Remove.Render("- removes"))
+		b.WriteString(tui.Theme.Remove.Render(fmt.Sprintf("- removes (%d, destructive)", len(removes))))
 		b.WriteString("\n")
 		for _, op := range removes {
 			label := op.Target
@@ -605,7 +753,7 @@ func (m *applyReviewModel) updateViewport(idx int) {
 	}
 
 	if len(upgrades) > 0 {
-		b.WriteString(tui.Theme.Warn.Render("↑ upgrades"))
+		b.WriteString(tui.Theme.Warn.Render(fmt.Sprintf("↑ upgrades (%d)", len(upgrades))))
 		b.WriteString("\n")
 		for _, op := range upgrades {
 			label := op.Target
@@ -623,7 +771,64 @@ func (m *applyReviewModel) updateViewport(idx int) {
 }
 
 func (m *applyReviewModel) selectiveRightView() string {
-	return m.opList.View()
+	view := strings.TrimRight(m.opList.View(), " \n")
+	height := max(1, m.opList.Height())
+	idx := m.selectedPlanIndex()
+	if idx < 0 && m.list.FilterValue() == "" && len(m.plans) > 0 {
+		idx = 0
+	}
+	if idx < 0 || idx >= len(m.plans) || len(m.plans[idx].Upgrades.Operations) == 0 {
+		lines := strings.Split(view, "\n")
+		for len(lines) < height {
+			lines = append(lines, "")
+		}
+		return strings.Join(lines, "\n")
+	}
+	operations := m.plans[idx].Upgrades.Operations
+	lines := strings.Split(view, "\n")
+	if len(lines) >= height {
+		return view
+	}
+	remaining := height - len(lines) - 1
+	shown := min(len(operations), max(0, remaining))
+	hidden := len(operations) - shown
+	summary := fmt.Sprintf("upgrades (%d): %d shown, %d hidden",
+		len(operations), shown, hidden)
+	availableWidth := max(1, m.opList.Width())
+	lines = append(lines, tui.Truncate(summary, availableWidth))
+	for _, op := range operations[:shown] {
+		label := op.Target
+		if op.Detail != "" {
+			label += "  " + op.Detail
+		}
+		lines = append(lines, tui.Truncate("  ↑ "+label, availableWidth))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (m *applyReviewModel) selectedPlanIndex() int {
+	if name := m.selectedPlanName(); name != "" {
+		return m.planIndex(name)
+	}
+	if m.list.SettingFilter() || m.list.FilterValue() != "" {
+		return -1
+	}
+	idx := m.list.GlobalIndex()
+	if idx >= 0 && idx < len(m.plans) {
+		return idx
+	}
+	if len(m.plans) > 0 {
+		return 0
+	}
+	return -1
+}
+
+func (m *applyReviewModel) selectedUpgradeCount() int {
+	idx := m.selectedPlanIndex()
+	if idx < 0 || idx >= len(m.plans) {
+		return 0
+	}
+	return len(m.plans[idx].Upgrades.Operations)
 }
 
 func (m *applyReviewModel) updateList(msg tea.Msg) tea.Cmd {
@@ -632,16 +837,64 @@ func (m *applyReviewModel) updateList(msg tea.Msg) tea.Cmd {
 	return cmd
 }
 
+func (m *applyReviewModel) selectedPlanName() string {
+	item, ok := m.list.SelectedItem().(pluginPlanItem)
+	if ok {
+		return item.plan.Name
+	}
+	idx := m.list.GlobalIndex()
+	if idx >= 0 && idx < len(m.plans) {
+		if len(m.list.VisibleItems()) == 0 {
+			return ""
+		}
+		return m.plans[idx].Name
+	}
+	if !m.list.IsFiltered() && !m.list.SettingFilter() && len(m.plans) > 0 {
+		return m.plans[0].Name
+	}
+	return ""
+}
+
+func (m *applyReviewModel) planIndex(name string) int {
+	for i, p := range m.plans {
+		if p.Name == name {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *applyReviewModel) syncSelectedPlan(previous string) {
+	name := m.selectedPlanName()
+	if name == previous && name != "" {
+		return
+	}
+	idx := m.planIndex(name)
+	if idx < 0 {
+		if m.selective {
+			m.opItems = nil
+			m.opList.SetItems(nil)
+		}
+		m.viewport.SetContent("")
+		m.viewport.GotoTop()
+		return
+	}
+	if m.selective {
+		m.rebuildOpItemsForPlugin(idx)
+	}
+	m.updateViewport(idx)
+}
+
 func (m *applyReviewModel) resizePanes() {
 	if tui.Narrow(m.width) {
 		w := max(12, m.width-4)
-		available := max(6, m.height-14)
+		available := max(3, m.height-19)
 		h := available / 2
 		m.list.SetWidth(w)
 		m.list.SetHeight(h)
 		if m.selective {
 			m.opList.SetWidth(w)
-			m.opList.SetHeight(max(3, available-h))
+			m.opList.SetHeight(max(1, available-h))
 		} else {
 			m.viewport.Width = w
 			m.viewport.Height = max(3, available-h)
@@ -692,10 +945,8 @@ func (m *applyReviewModel) rebuildOpItemsForPlugin(pluginIdx int) {
 		return
 	}
 
-	// Combine drift ops and upgrade ops
-	var allOps []plugin.Operation
-	allOps = append(allOps, p.Report.Operations...)
-	allOps = append(allOps, p.Upgrades.Operations...)
+	// Upgrades are run separately and remain informational in selective mode.
+	allOps := p.Report.Operations
 
 	m.opItems = make([]checkedOp, len(allOps))
 	for i, op := range allOps {
@@ -730,14 +981,38 @@ func (m *applyReviewModel) currentPluginOpsChecked() bool {
 	return true
 }
 
+func (m *applyReviewModel) selectionCounts() (selected, total int) {
+	for pi, p := range m.plans {
+		for _, op := range p.Report.Operations {
+			total++
+			checked := true
+			if values := m.checkedOps[pi]; values != nil {
+				if value, ok := values[opKey(op)]; ok {
+					checked = value
+				}
+			}
+			if checked {
+				selected++
+			}
+		}
+	}
+	return selected, total
+}
+
+func (m *applyReviewModel) hasUpgrades() bool {
+	for _, p := range m.plans {
+		if len(p.Upgrades.Operations) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // hasAnyChecked returns true when at least one operation is checked across all plugins.
 // It mirrors the default-checked semantics of buildFilteredPlans: an operation is
 // considered checked if it is not yet present in checkedOps (default) or is explicitly true.
 func (m *applyReviewModel) hasAnyChecked() bool {
 	for pi, p := range m.plans {
-		if p.InSync && !p.Upgrades.HasUpgrades() {
-			continue
-		}
 		// Check drift ops
 		for _, op := range p.Report.Operations {
 			key := opKey(op)
@@ -750,19 +1025,6 @@ func (m *applyReviewModel) hasAnyChecked() bool {
 				}
 			}
 			// Not stored in map yet — default to checked
-			return true
-		}
-		// Check upgrade ops
-		for _, op := range p.Upgrades.Operations {
-			key := opKey(op)
-			if m.checkedOps[pi] != nil {
-				if checked, ok := m.checkedOps[pi][key]; ok {
-					if checked {
-						return true
-					}
-					continue
-				}
-			}
 			return true
 		}
 	}
