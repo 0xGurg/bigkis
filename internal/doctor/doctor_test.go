@@ -243,3 +243,34 @@ func TestRender_IncludesHints(t *testing.T) {
 		t.Errorf("render missing fields:\n%s", out)
 	}
 }
+
+func TestAURDeclarationsCheck_WarnsOnRepoInstalledPackage(t *testing.T) {
+	cfg := &config.Config{
+		Settings: config.Settings{Enabled: []string{config.PluginAUR}},
+		AUR:      config.AUR{Packages: []string{"hyprshot", "brave-bin"}},
+	}
+	env := Env{
+		PacmanList: func(args ...string) (string, error) {
+			switch args[0] {
+			case "-Qq":
+				return "hyprshot\nbrave-bin\nneovim\n", nil
+			case "-Qqm":
+				return "brave-bin\n", nil
+			}
+			return "", nil
+		},
+	}
+	got := aurDeclarationsCheck(cfg, env)
+	if got.Status != StatusWarn {
+		t.Fatalf("status = %q, want warn", got.Status)
+	}
+	if !strings.Contains(got.Message, "hyprshot") {
+		t.Errorf("message should name hyprshot: %q", got.Message)
+	}
+	if strings.Contains(got.Message, "brave-bin") {
+		t.Errorf("foreign AUR package must not be reported: %q", got.Message)
+	}
+	if !strings.Contains(got.Hint, "[pacman]") {
+		t.Errorf("hint should point at [pacman]: %q", got.Hint)
+	}
+}

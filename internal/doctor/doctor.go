@@ -9,6 +9,7 @@
 package doctor
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -50,6 +51,7 @@ type Env struct {
 	Geteuid       func() int
 	Getenv        func(string) string
 	LookPath      func(string) (string, error)
+	PacmanList    func(args ...string) (string, error) // pacman -Qq / -Qqm
 	StatePath     string
 	RollbackDir   string
 	FlatpakRemote func(name string) (bool, error) // returns (exists, err)
@@ -59,10 +61,12 @@ type Env struct {
 // remote probe via `flatpak remotes`.
 func DefaultEnv(statePath, rollbackDir string) Env {
 	return Env{
-		Geteuid:       os.Geteuid,
-		Getenv:        os.Getenv,
-		LookPath:      exec.LookPath,
-		StatePath:     statePath,
+		Geteuid:    os.Geteuid,
+		Getenv:     os.Getenv,
+		LookPath:   exec.LookPath,
+		PacmanList: realPacmanList,
+		StatePath:  statePath,
+
 		RollbackDir:   rollbackDir,
 		FlatpakRemote: realFlatpakRemote,
 	}
@@ -93,6 +97,7 @@ func Run(cfg *config.Config, configErr error, env Env) Report {
 		r.Checks = append(r.Checks, applyUpgradeNote())
 		r.Checks = append(r.Checks, aurHelperCheck(cfg, env))
 		r.Checks = append(r.Checks, aurUserCheck(cfg, env))
+		r.Checks = append(r.Checks, aurDeclarationsCheck(cfg, env))
 		r.Checks = append(r.Checks, nodeManagerChecks(cfg, env)...)
 		r.Checks = append(r.Checks, flatpakRemoteCheck(cfg, env))
 	}
@@ -204,6 +209,76 @@ func aurUserCheck(cfg *config.Config, env Env) Check {
 	}
 	return Check{Name: "aur:user", Status: StatusOK,
 		Message: "aur helper will run as " + user}
+}
+
+// aurDeclarationsCheck warns when a package declared under [aur] is actually
+// installed from an official repository. The AUR plugin treats it as
+// satisfied (it cannot reinstall it as foreign), but the declaration belongs
+// under [pacman] so ownership and removals stay meaningful.
+func aurDeclarationsCheck(cfg *config.Config, env Env) Check {
+	if !cfg.IsEnabled(config.PluginAUR) {
+		return Check{Name: "aur:declared", Status: StatusOK, Message: "aur plugin not enabled; skipped"}
+	}
+	if len(cfg.AUR.Packages) == 0 {
+		return Check{Name: "aur:declared", Status: StatusOK, Message: "no AUR packages declared"}
+	}
+	if env.PacmanList == nil {
+		return Check{Name: "aur:declared", Status: StatusOK, Message: "package queries unavailable; skipped"}
+	}
+	installed, err := pacmanPackages(env, "-Qq")
+	if err != nil {
+		return Check{Name: "aur:declared", Status: StatusWarn,
+			Message: "could not list installed packages: " + err.Error()}
+	}
+	foreign, err := pacmanPackages(env, "-Qqm")
+	if err != nil {
+		return Check{Name: "aur:declared", Status: StatusWarn,
+			Message: "could not list foreign packages: " + err.Error()}
+	}
+
+	var misplaced []string
+	for _, name := range cfg.AUR.Packages {
+		if _, ok := installed[name]; !ok {
+			continue
+		}
+		if _, ok := foreign[name]; ok {
+			continue
+		}
+		misplaced = append(misplaced, name)
+	}
+	if len(misplaced) == 0 {
+		return Check{Name: "aur:declared", Status: StatusOK,
+			Message: "declared AUR packages are consistent with installed ownership"}
+	}
+	sort.Strings(misplaced)
+	return Check{Name: "aur:declared", Status: StatusWarn,
+		Message: strings.Join(misplaced, ", ") + " installed from official repositories but declared under [aur]",
+		Hint:    "move them to [pacman] so bigkis manages them as repository packages"}
+}
+
+func pacmanPackages(env Env, query string) (map[string]struct{}, error) {
+	out, err := env.PacmanList(query)
+	if err != nil {
+		// pacman exits 1 with empty output when the list is empty.
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return map[string]struct{}{}, nil
+		}
+		return nil, err
+	}
+	set := make(map[string]struct{})
+	for _, line := range strings.Split(out, "\n") {
+		name, _, _ := strings.Cut(strings.TrimSpace(line), " ")
+		if name != "" {
+			set[name] = struct{}{}
+		}
+	}
+	return set, nil
+}
+
+func realPacmanList(args ...string) (string, error) {
+	out, err := exec.Command("pacman", args...).Output()
+	return string(out), err
 }
 
 func nodeManagerChecks(cfg *config.Config, env Env) []Check {
