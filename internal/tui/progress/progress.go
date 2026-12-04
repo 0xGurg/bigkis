@@ -69,22 +69,23 @@ type task struct {
 
 // Model is the execution/progress screen.
 type Model struct {
-	tasks   []task
-	verbose bool
-	exec    Executor
-	events  chan Event
+	tasks  []task
+	exec   Executor
+	events chan Event
 
-	viewport     viewport.Model
-	log          []string
-	follow       bool
-	step         string
-	width        int
-	height       int
-	finished     bool
-	cancelNotice bool
-	err          error
-	closed       bool
-	mu           sync.RWMutex
+	viewport      viewport.Model
+	log           []string
+	follow        bool
+	step          string
+	currentPlugin string
+	showLog       bool
+	width         int
+	height        int
+	finished      bool
+	cancelNotice  bool
+	err           error
+	closed        bool
+	mu            sync.RWMutex
 }
 
 const maxLogLines = 2000
@@ -98,11 +99,11 @@ func New(tasks []Task, verbose bool, exec Executor) *Model {
 	}
 	return &Model{
 		tasks:    copied,
-		verbose:  verbose,
 		exec:     exec,
 		events:   make(chan Event, 1024),
 		viewport: viewport.New(1, 1),
 		follow:   true,
+		showLog:  verbose,
 	}
 }
 
@@ -175,7 +176,12 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.cancelNotice = true
 			return m, nil
 		}
-		if m.verbose {
+		if msg.String() == "v" {
+			m.showLog = !m.showLog
+			m.refreshLog()
+			return m, nil
+		}
+		if m.showLog {
 			var cmd tea.Cmd
 			m.viewport, cmd = m.viewport.Update(msg)
 			m.follow = m.viewport.AtBottom()
@@ -189,17 +195,23 @@ func (m *Model) handle(event Event) {
 	switch event.Kind {
 	case EventStep:
 		m.step = event.Text
+		if event.Plugin != "" {
+			m.currentPlugin = event.Plugin
+		}
 		m.addLog(event.Text)
 	case EventPluginStart:
-		m.step = event.Text
-		if m.step == "" {
-			m.step = event.Plugin
+		if event.Plugin != "" {
+			m.currentPlugin = event.Plugin
 		}
+		m.step = event.Text
 		if i := m.taskIndex(event.Plugin, event.Phase); i >= 0 {
 			m.tasks[i].state = taskRunning
 		}
 		m.addLog(event.Text)
 	case EventPluginDone:
+		if event.Plugin != "" {
+			m.currentPlugin = event.Plugin
+		}
 		if i := m.taskIndex(event.Plugin, event.Phase); i >= 0 {
 			m.tasks[i].err = event.Err
 			if event.Err != nil {
@@ -236,7 +248,7 @@ func (m *Model) handle(event Event) {
 }
 
 func (m *Model) addLog(line string) {
-	if m.verbose && line != "" {
+	if line != "" {
 		m.log = append(m.log, line)
 		if len(m.log) > maxLogLines {
 			m.log = m.log[len(m.log)-maxLogLines:]
@@ -245,7 +257,7 @@ func (m *Model) addLog(line string) {
 }
 
 func (m *Model) refreshLog() {
-	if !m.verbose {
+	if !m.showLog {
 		return
 	}
 	m.viewport.SetContent(strings.Join(m.log, "\n"))
@@ -287,14 +299,21 @@ func (m *Model) View() string {
 		height = 24
 	}
 
+	plugins := m.plugins()
 	header := tui.Theme.Title.Render("Applying changes") + "  " +
-		tui.Theme.Chip.Render(fmt.Sprintf("%d/%d plugins", m.completed(), len(m.plugins())))
+		tui.Theme.Chip.Render(fmt.Sprintf("%d tasks · %d plugins", len(m.tasks), len(plugins)))
+	summary := tui.Theme.Dim.Render(m.summary())
 	rows := m.taskRows(width)
-	body := header + "\n" + strings.Join(rows, "\n")
-	if m.step != "" {
-		body += "\n\n" + tui.Theme.Step.Render(tui.Truncate("  "+m.step, width))
+	body := header + "\n" + summary
+	if !m.finished {
+		if current := m.currentLine(); current != "" {
+			body += "\n" + current
+		}
 	}
-	if m.verbose {
+	if len(rows) > 0 {
+		body += "\n" + strings.Join(rows, "\n")
+	}
+	if m.showLog {
 		m.viewport.Width = max(1, width-4)
 		logHeight := max(3, height-lipgloss.Height(body)-5)
 		if logHeight > 1 {
@@ -320,8 +339,15 @@ func (m *Model) View() string {
 	bindings := []components.HelpBinding{}
 	if m.finished {
 		bindings = append(bindings, components.HelpBinding{Key: "enter", Desc: "close"}, components.HelpBinding{Key: "q", Desc: "close"})
-	} else if m.verbose {
-		bindings = append(bindings, components.HelpBinding{Key: "↑↓", Desc: "scroll"})
+	} else {
+		if m.showLog {
+			bindings = append(bindings, components.HelpBinding{Key: "↑↓", Desc: "scroll"})
+		}
+		logAction := "show log"
+		if m.showLog {
+			logAction = "hide log"
+		}
+		bindings = append(bindings, components.HelpBinding{Key: "v", Desc: logAction})
 	}
 	footer := components.NewHelpBar(bindings...).ViewWidth(width)
 	if footer != "" {
@@ -341,14 +367,40 @@ func truncateLines(content string, width, height int) string {
 	return strings.Join(lines, "\n")
 }
 
-func (m *Model) completed() int {
-	n := 0
+func (m *Model) summary() string {
+	pending, running, done, failed := 0, 0, 0, 0
 	for _, p := range m.plugins() {
-		if p.state == taskDone || p.state == taskFailed {
-			n++
+		switch p.state {
+		case taskRunning:
+			running++
+		case taskDone:
+			done++
+		case taskFailed:
+			failed++
+		default:
+			pending++
 		}
 	}
-	return n
+	return fmt.Sprintf("plugins: pending %d  ·  running %d  ·  done %d  ·  failed %d",
+		pending, running, done, failed)
+}
+
+func (m *Model) currentLine() string {
+	if m.currentPlugin == "" && m.step == "" {
+		return ""
+	}
+	width := m.width
+	if width <= 0 {
+		width = 80
+	}
+	label := "current"
+	if m.currentPlugin != "" {
+		label += ": " + m.currentPlugin
+	}
+	if m.step != "" {
+		label += " — " + m.step
+	}
+	return tui.Theme.Step.Render(tui.Truncate(label, width))
 }
 
 func (m *Model) failed() int {

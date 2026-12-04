@@ -192,6 +192,106 @@ func TestModel_FinishedOnlyAfterDone(t *testing.T) {
 	}
 }
 
+func TestModel_HeaderSummaryAndCurrentContext(t *testing.T) {
+	m := New([]Task{
+		{Name: "aur", Phase: PhaseUpgrade},
+		{Name: "aur", Phase: PhaseApply, Operations: 2},
+		{Name: "pacman", Phase: PhaseApply},
+	}, false, nil)
+	m.width, m.height = 80, 24
+	m.handle(Event{Kind: EventPluginStart, Plugin: "aur", Phase: PhaseApply, Text: "resolving dependencies"})
+	m.handle(Event{Kind: EventPluginDone, Plugin: "aur", Phase: PhaseApply})
+
+	view := m.View()
+	for _, want := range []string{
+		"3 tasks",
+		"2 plugins",
+		"pending 2",
+		"running 0",
+		"done 0",
+		"failed 0",
+		"current: aur — resolving dependencies",
+	} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("view missing %q:\n%s", want, view)
+		}
+	}
+}
+
+func TestModel_CurrentContextClearsStaleStepOnPluginStart(t *testing.T) {
+	m := New([]Task{
+		{Name: "plugin-a", Phase: PhaseApply},
+		{Name: "plugin-b", Phase: PhaseApply},
+	}, false, nil)
+	m.width, m.height = 80, 20
+	m.handle(Event{Kind: EventPluginStart, Plugin: "plugin-a", Phase: PhaseApply, Text: "fetching metadata"})
+	m.handle(Event{Kind: EventPluginStart, Plugin: "plugin-b", Phase: PhaseApply})
+
+	view := m.View()
+	if !strings.Contains(view, "current: plugin-b") {
+		t.Fatalf("view should show the second plugin as current:\n%s", view)
+	}
+	if strings.Contains(view, "fetching metadata") {
+		t.Fatalf("view retained the previous plugin's step:\n%s", view)
+	}
+}
+
+func TestModel_LogToggleDoesNotChangeProgress(t *testing.T) {
+	m := New([]Task{{Name: "aur", Phase: PhaseApply}}, false, nil)
+	m.width, m.height = 80, 24
+	m.handle(Event{Kind: EventPluginStart, Plugin: "aur", Phase: PhaseApply, Text: "starting"})
+	m.handle(Event{Kind: EventOutput, Text: "command output"})
+	before := m.tasks[0].state
+
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	if !m.showLog || !strings.Contains(m.View(), "command output") {
+		t.Fatalf("v should open the log pane:\n%s", m.View())
+	}
+	if m.tasks[0].state != before || m.Finished() {
+		t.Fatal("opening the log changed executor progress")
+	}
+
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	if m.showLog || strings.Contains(m.View(), "command output") {
+		t.Fatalf("v should close the log pane:\n%s", m.View())
+	}
+	if m.tasks[0].state != before {
+		t.Fatal("closing the log changed executor progress")
+	}
+}
+
+func TestModel_FinishedStatesAreTruthful(t *testing.T) {
+	m := New([]Task{{Name: "aur", Phase: PhaseApply}}, false, nil)
+	m.width, m.height = 60, 12
+	m.handle(Event{Kind: EventPluginStart, Plugin: "aur", Phase: PhaseApply, Text: "running"})
+	if strings.Contains(m.View(), "Completed successfully") {
+		t.Fatal("running model reported success before EventDone")
+	}
+	m.handle(Event{Kind: EventPluginDone, Plugin: "aur", Phase: PhaseApply})
+	m.handle(Event{Kind: EventDone})
+	if !m.Finished() || !strings.Contains(m.View(), "Completed successfully") {
+		t.Fatalf("finished model did not report success:\n%s", m.View())
+	}
+	if strings.Contains(m.View(), "current:") {
+		t.Fatalf("finished model should hide current context:\n%s", m.View())
+	}
+}
+
+func TestModel_NarrowViewKeepsContextAndSummaryReadable(t *testing.T) {
+	m := New([]Task{{Name: "very-long-plugin-name", Phase: PhaseApply}}, false, nil)
+	m.width, m.height = 32, 8
+	m.handle(Event{Kind: EventPluginStart, Plugin: "very-long-plugin-name", Phase: PhaseApply, Text: "installing"})
+	view := m.View()
+	for _, line := range strings.Split(view, "\n") {
+		if got := lipgloss.Width(line); got > m.width {
+			t.Fatalf("narrow line is %d columns: %q", got, line)
+		}
+	}
+	if !strings.Contains(view, "pending 0") || !strings.Contains(view, "current:") {
+		t.Fatalf("narrow view lost summary/context:\n%s", view)
+	}
+}
+
 func TestModel_MismatchedPhaseDoesNotRetarget(t *testing.T) {
 	m := New([]Task{{Name: "pacman", Phase: "upgrade"}, {Name: "pacman", Phase: "apply"}}, false, nil)
 	m.handle(Event{Kind: EventPluginStart, Plugin: "pacman", Phase: "sync"})
