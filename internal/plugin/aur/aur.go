@@ -96,6 +96,24 @@ func (a *AUR) Probe(r *runner.Runner) ([]string, error) {
 	return splitLines(out), nil
 }
 
+// installedPackages returns the names of every installed package, regardless
+// of whether it came from a repository or the AUR.
+func (a *AUR) installedPackages(r *runner.Runner) (map[string]struct{}, error) {
+	out, err := r.Capture("pacman", "-Qq")
+	if err != nil {
+		// pacman exits non-zero when nothing is installed; treat as empty.
+		if runner.IsExitCode(err, 1) {
+			return map[string]struct{}{}, nil
+		}
+		return nil, err
+	}
+	installed := make(map[string]struct{})
+	for _, name := range splitLines(out) {
+		installed[name] = struct{}{}
+	}
+	return installed, nil
+}
+
 func (a *AUR) Plan(cfg *config.Config, st *state.State) (plugin.Report, error) {
 	a.helper = cfg.Settings.AURHelper
 	r := a.runner
@@ -111,6 +129,24 @@ func (a *AUR) Plan(cfg *config.Config, st *state.State) (plugin.Report, error) {
 		return plugin.Report{}, err
 	}
 	d := plan.Compute(cfg.AUR.Packages, actual, last, cfg.AUR.Ignored)
+	// A declared AUR package may already be installed from an official
+	// repository (or have been replaced by one). The foreign-package probe
+	// cannot see it, so re-planning it would make the helper try a repo sync
+	// through sudo on every apply. Treat any installed package as satisfied;
+	// doctor flags the misplaced declaration.
+	if len(d.Add) > 0 {
+		installed, err := a.installedPackages(r)
+		if err != nil {
+			return plugin.Report{}, fmt.Errorf("probe installed packages: %w", err)
+		}
+		var add []string
+		for _, name := range d.Add {
+			if _, ok := installed[name]; !ok {
+				add = append(add, name)
+			}
+		}
+		d.Add = add
+	}
 	a.cachedDiff = &d
 
 	rep := plugin.Report{Plugin: a.Name()}

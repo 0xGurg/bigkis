@@ -619,3 +619,41 @@ func TestPendingUpgrades_CommandFailsReturnsError(t *testing.T) {
 		t.Errorf("expected yay -Qua error, got: %v", err)
 	}
 }
+
+func TestPlan_TreatsRepoInstalledDeclarationAsSatisfied(t *testing.T) {
+	stubLookPath(t, map[string]bool{"pacman": true, "yay": true})
+	stubProcessUser(t, 1000, map[string]string{})
+	planF := runner.NewFake()
+	planF.Respond = func(name string, args []string) (string, string, int, error) {
+		if name == "pacman" && len(args) == 1 {
+			switch args[0] {
+			case "-Qqm":
+				// No foreign packages, so both declared packages look missing.
+				return "", "", 1, runner.NewExitError(1, "exit status 1")
+			case "-Qq":
+				// hyprshot is installed from an official repository.
+				return "hyprshot\nneovim\n", "", 0, nil
+			}
+		}
+		return "", "", 0, nil
+	}
+	a := New()
+	a.SetRunner(planF.Runner)
+	cfg := &config.Config{
+		Settings: config.Settings{AURHelper: "yay"},
+		AUR:      config.AUR{Packages: []string{"hyprshot", "missing-aur"}},
+	}
+	rep, err := a.Plan(cfg, &state.State{})
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+	if len(rep.Operations) != 1 {
+		t.Fatalf("operations = %+v, want only the missing package", rep.Operations)
+	}
+	if rep.Operations[0].Kind != plugin.OpAdd || rep.Operations[0].Target != "missing-aur" {
+		t.Fatalf("operation = %+v, want add missing-aur", rep.Operations[0])
+	}
+	if !reflect.DeepEqual(a.cachedDiff.Add, []string{"missing-aur"}) {
+		t.Fatalf("cached Add = %v, want [missing-aur]", a.cachedDiff.Add)
+	}
+}
