@@ -32,6 +32,7 @@ type fakePlugin struct {
 	planReport    plugin.Report
 	planErr       error
 	persistErr    error
+	upgradeReport plugin.UpgradeReport
 }
 
 func (p *fakePlugin) Name() string { return p.name }
@@ -62,6 +63,12 @@ func (p *fakePlugin) PersistState(cfg *config.Config, st *state.State) error {
 	return st.Set(p.name, p.stateValue)
 }
 func (p *fakePlugin) PendingUpgrades(cfg *config.Config, r *runner.Runner) (plugin.UpgradeReport, error) {
+	if p.upgradeErr != nil {
+		return plugin.UpgradeReport{}, p.upgradeErr
+	}
+	if p.upgradeReport.Plugin != "" || len(p.upgradeReport.Operations) > 0 {
+		return p.upgradeReport, nil
+	}
 	return plugin.UpgradeReport{Plugin: p.name}, nil
 }
 
@@ -682,5 +689,147 @@ func TestHasNonPacmanStages(t *testing.T) {
 	}
 	if !hasNonPacmanStages([]stage{{Plugin: &fakePlugin{name: "pacman"}}, {Plugin: &fakePlugin{name: "flatpak"}}}) {
 		t.Fatal("non-pacman stage should disable --select")
+	}
+}
+
+func TestHasAURApplyStage(t *testing.T) {
+	aur := &fakePlugin{name: config.PluginAUR}
+	pacman := &fakePlugin{name: config.PluginPacman}
+
+	tests := []struct {
+		name string
+		run  applyRun
+		want bool
+	}{
+		{
+			name: "AUR apply stage",
+			run:  applyRun{plan: planResult{stages: []stage{{Plugin: aur}}}},
+			want: true,
+		},
+		{
+			name: "pacman-only apply",
+			run:  applyRun{plan: planResult{stages: []stage{{Plugin: pacman}}}},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := hasAURApplyStage(tt.run); got != tt.want {
+				t.Fatalf("hasAURApplyStage() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProgressTUIAllowedDoesNotMaskAURPasswordPrompt(t *testing.T) {
+	aur := &fakePlugin{name: config.PluginAUR}
+	pacman := &fakePlugin{name: config.PluginPacman}
+
+	for _, tt := range []struct {
+		name        string
+		run         applyRun
+		aurPending  bool
+		aurProbeErr error
+		euid        int
+		sudo        bool
+		wantReason  string
+	}{
+		{
+			name:       "root with pending AUR install",
+			run:        applyRun{plan: planResult{stages: []stage{{Plugin: aur}}}},
+			euid:       0,
+			wantReason: "an AUR install/removal may request sudo, so the helper can read your password",
+		},
+		{
+			name:       "root with pending AUR upgrade",
+			run:        applyRun{upgradePlugins: []plugin.Plugin{aur}},
+			aurPending: true,
+			euid:       0,
+			wantReason: "AUR upgrades may request sudo, so the helper can read your password",
+		},
+		{
+			name: "AUR enabled without pending upgrade keeps TUI",
+			run:  applyRun{upgradePlugins: []plugin.Plugin{aur}},
+			euid: 0,
+		},
+		{
+			name:        "AUR probe error fails closed",
+			run:         applyRun{upgradePlugins: []plugin.Plugin{aur}},
+			aurProbeErr: errors.New("probe failed"),
+			euid:        0,
+			wantReason:  "could not check AUR upgrades (probe failed); running without the progress screen",
+		},
+		{
+			name: "no-upgrade skips AUR probe",
+			run:  applyRun{upgradePlugins: []plugin.Plugin{aur}, noUpgrade: true},
+			euid: 0,
+		},
+		{
+			name: "pacman with cached sudo keeps TUI",
+			run:  applyRun{plan: planResult{stages: []stage{{Plugin: pacman}}}},
+			euid: 1000,
+			sudo: true,
+		},
+		{
+			name:       "uncached sudo disables TUI",
+			run:        applyRun{},
+			euid:       1000,
+			wantReason: "sudo is not already authorized for non-interactive use",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := progressTUIReason(tt.run, tt.aurPending, tt.aurProbeErr, tt.euid, tt.sudo)
+			if got != tt.wantReason {
+				t.Fatalf("progressTUIReason() = %q, want %q", got, tt.wantReason)
+			}
+		})
+	}
+}
+
+func TestPendingAURUpgradesRechecksHelper(t *testing.T) {
+	tests := []struct {
+		name        string
+		plugin      *fakePlugin
+		wantPending bool
+		wantErr     bool
+	}{
+		{
+			name: "pending upgrade",
+			plugin: &fakePlugin{
+				name: config.PluginAUR,
+				upgradeReport: plugin.UpgradeReport{
+					Plugin:     config.PluginAUR,
+					Operations: []plugin.Operation{{Kind: plugin.OpUpdate, Target: "pkg"}},
+				},
+			},
+			wantPending: true,
+		},
+		{
+			name:    "probe failure",
+			plugin:  &fakePlugin{name: config.PluginAUR, upgradeErr: errors.New("probe failed")},
+			wantErr: true,
+		},
+		{
+			name:   "empty AUR report",
+			plugin: &fakePlugin{name: config.PluginAUR},
+		},
+		{
+			name:    "other plugin only",
+			plugin:  &fakePlugin{name: config.PluginPacman},
+			wantErr: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := pendingAURUpgrades(applyRun{upgradePlugins: []plugin.Plugin{tt.plugin}})
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("pendingAURUpgrades() err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if got != tt.wantPending {
+				t.Fatalf("pendingAURUpgrades() = %v, want %v", got, tt.wantPending)
+			}
+		})
 	}
 }
