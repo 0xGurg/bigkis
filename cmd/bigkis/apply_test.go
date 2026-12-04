@@ -833,3 +833,77 @@ func TestPendingAURUpgradesRechecksHelper(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyNeedsSudo(t *testing.T) {
+	pacman := &fakePlugin{name: config.PluginPacman}
+	flatpak := &fakePlugin{name: config.PluginFlatpak}
+	aur := &fakePlugin{name: config.PluginAUR}
+	node := &fakePlugin{name: config.PluginNode}
+
+	tests := []struct {
+		name      string
+		plan      planResult
+		upgrades  []plugin.Plugin
+		noUpgrade bool
+		euid      int
+		sudoUser  string
+		want      bool
+	}{
+		{
+			name: "user with pacman stage",
+			plan: planResult{stages: []stage{{Plugin: pacman}}},
+			euid: 1000,
+			want: true,
+		},
+		{
+			name: "user with flatpak stage",
+			plan: planResult{stages: []stage{{Plugin: flatpak}}},
+			euid: 1000,
+			want: true,
+		},
+		{
+			name: "user with only node stage",
+			plan: planResult{stages: []stage{{Plugin: node}}},
+			euid: 1000,
+		},
+		{
+			name:     "user with pacman upgrade",
+			upgrades: []plugin.Plugin{pacman},
+			euid:     1000,
+			want:     true,
+		},
+		{
+			name:      "no-upgrade ignores upgrade plugins",
+			upgrades:  []plugin.Plugin{pacman},
+			noUpgrade: true,
+			euid:      1000,
+		},
+		{
+			name: "root without SUDO_USER needs no prompt",
+			plan: planResult{stages: []stage{{Plugin: pacman}}},
+			euid: 0,
+		},
+		{
+			name:     "root with AUR work prompts as SUDO_USER",
+			plan:     planResult{stages: []stage{{Plugin: aur}}},
+			euid:     0,
+			sudoUser: "gurg",
+			want:     true,
+		},
+		{
+			name:     "root with pacman work needs no prompt",
+			plan:     planResult{stages: []stage{{Plugin: pacman}}},
+			euid:     0,
+			sudoUser: "gurg",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("SUDO_USER", tt.sudoUser)
+			if got := applyNeedsSudo(tt.plan, tt.upgrades, tt.noUpgrade, tt.euid); got != tt.want {
+				t.Fatalf("applyNeedsSudo() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

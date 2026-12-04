@@ -656,9 +656,14 @@ func runApply(c *cli.Context) error {
 	// TUI plan review: replaces the text confirm prompt with an interactive review.
 	// Gated: not --dry-run (already handled), not --yes (user skipped confirm),
 	// not --json (JSON path), and terminal is interactive.
-	usedReviewTUI := false
-	if !dryRun && !c.Bool("yes") && (plan.overall || !noUpgrade) && tui.ShouldUse(os.Stdout, os.Stdin, c.Bool("json"), c.Bool("quiet")) {
-		usedReviewTUI = true
+	useReviewTUI := !dryRun && !c.Bool("yes") && (plan.overall || !noUpgrade) &&
+		tui.ShouldUse(os.Stdout, os.Stdin, c.Bool("json"), c.Bool("quiet"))
+	if useReviewTUI && !ensureSudoForTUI(plan, upgradePlugins, noUpgrade, u) {
+		u.Warn("could not cache sudo credentials before the review screen; using line confirmation")
+		useReviewTUI = false
+	}
+	usedReviewTUI := useReviewTUI
+	if useReviewTUI {
 		// Collect pending upgrades for TUI display
 		var upgradeReports []plugin.UpgradeReport
 		if !noUpgrade {
@@ -852,6 +857,84 @@ func hasAURApplyStage(run applyRun) bool {
 		}
 	}
 	return false
+}
+
+// ensureSudoForTUI caches the sudo credentials apply will need before the
+// review screen takes over the terminal. Interactive prompts must happen while
+// the terminal is still in normal line mode; a prompt that lands after a
+// Bubble Tea program has run can fail even with a correct password. Returns
+// false when credentials cannot be cached, so the caller can fall back to the
+// line-based confirmation.
+func ensureSudoForTUI(plan planResult, upgrades []plugin.Plugin, noUpgrade bool, u *ui.UI) bool {
+	euid := os.Geteuid()
+	if !applyNeedsSudo(plan, upgrades, noUpgrade, euid) {
+		return true
+	}
+	if sudoCredentialCached(euid) {
+		return true
+	}
+	u.Info("system changes need sudo; authenticating before the review screen")
+	if err := primeSudo(euid); err != nil {
+		u.Warn("authentication failed: %v", err)
+		return false
+	}
+	return sudoCredentialCached(euid)
+}
+
+// applyNeedsSudo reports whether executing the plan will run sudo. AUR helpers
+// run as SUDO_USER and may elevate, so they count even when bigkis is root.
+func applyNeedsSudo(plan planResult, upgrades []plugin.Plugin, noUpgrade bool, euid int) bool {
+	if euid == 0 {
+		if os.Getenv("SUDO_USER") == "" {
+			return false
+		}
+		return hasPluginNamed(plan.stages, upgrades, noUpgrade, config.PluginAUR)
+	}
+	return hasPluginNamed(plan.stages, upgrades, noUpgrade,
+		config.PluginPacman, config.PluginFlatpak, config.PluginAUR)
+}
+
+func hasPluginNamed(stages []stage, upgrades []plugin.Plugin, noUpgrade bool, names ...string) bool {
+	matches := func(name string) bool {
+		for _, want := range names {
+			if name == want {
+				return true
+			}
+		}
+		return false
+	}
+	for _, s := range stages {
+		if matches(s.Plugin.Name()) {
+			return true
+		}
+	}
+	if !noUpgrade {
+		for _, p := range upgrades {
+			if matches(p.Name()) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func sudoCredentialCached(euid int) bool {
+	return sudoCommand(euid, "-n", "true") == nil
+}
+
+func primeSudo(euid int) error {
+	return sudoCommand(euid, "-v")
+}
+
+// sudoCommand runs sudo as the user an AUR helper would run as. When bigkis is
+// root under sudo, that is SUDO_USER; otherwise it is the current user.
+func sudoCommand(euid int, args ...string) error {
+	spec := runner.Spec{Name: "sudo", Args: args, Stdin: os.Stdin}
+	if euid == 0 {
+		spec.User = os.Getenv("SUDO_USER")
+	}
+	_, err := runner.New(false).Run(spec)
+	return err
 }
 
 func hasNonPacmanStages(stages []stage) bool {
