@@ -816,3 +816,116 @@ func TestApply_SubsetRemovalDoesNotPruneDeclaredDependency(t *testing.T) {
 		t.Fatalf("prune argv = %v, want only neovim", rns.Args)
 	}
 }
+
+func TestApply_RemovesPlannedLeftoverThatIsNotOrphan(t *testing.T) {
+	stubLookPath(t)
+	planF := runner.NewFake()
+	planF.Respond = func(name string, args []string) (string, string, int, error) {
+		if name == "pacman" && len(args) == 1 {
+			switch args[0] {
+			case "-Qqen", "-Qq":
+				return "neovim\nnpm\n", "", 0, nil
+			}
+		}
+		return "", "", 0, nil
+	}
+	p := New()
+	p.SetRunner(planF.Runner)
+	cfg := &config.Config{
+		Pacman:   config.Pacman{Packages: []string{"neovim"}},
+		Settings: config.Settings{PruneOrphans: config.PruneOrphansScoped},
+	}
+	st := &state.State{}
+	if err := st.Set("pacman", []string{"neovim", "npm"}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := p.Plan(cfg, st)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	applyF := runner.NewFake()
+	applyF.Respond = func(name string, args []string) (string, string, int, error) {
+		if name != "pacman" {
+			return "", "", 0, nil
+		}
+		switch {
+		case len(args) == 1 && args[0] == "-Qdtq":
+			// npm is not an orphan: optional dependents keep it out of -Qdt.
+			return "", "", 1, runner.NewExitError(1, "exit status 1")
+		case len(args) == 1 && args[0] == "-Qq":
+			return "neovim\nnpm\n", "", 0, nil
+		case len(args) == 2 && args[0] == "-Qi":
+			return "Name            : npm\nRequired By     : None\n", "", 0, nil
+		}
+		return "", "", 0, nil
+	}
+	if err := p.Apply(cfg, st, report, applyF.Runner, silentUI()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	var rns *runner.FakeCall
+	for i, c := range applyF.Calls {
+		if len(c.Args) > 0 && c.Args[0] == "-Rns" {
+			rns = &applyF.Calls[i]
+		}
+	}
+	if rns == nil {
+		t.Fatalf("expected npm to be removed, got %+v", applyF.Calls)
+	}
+	if !reflect.DeepEqual(rns.Args, []string{"-Rns", "--noconfirm", "npm"}) {
+		t.Fatalf("remove argv = %v, want npm", rns.Args)
+	}
+}
+
+func TestApply_LeavesHardRequiredLeftover(t *testing.T) {
+	stubLookPath(t)
+	planF := runner.NewFake()
+	planF.Respond = func(name string, args []string) (string, string, int, error) {
+		if name == "pacman" && len(args) == 1 {
+			switch args[0] {
+			case "-Qqen", "-Qq":
+				return "neovim\nnpm\n", "", 0, nil
+			}
+		}
+		return "", "", 0, nil
+	}
+	p := New()
+	p.SetRunner(planF.Runner)
+	cfg := &config.Config{
+		Pacman:   config.Pacman{Packages: []string{"neovim"}},
+		Settings: config.Settings{PruneOrphans: config.PruneOrphansScoped},
+	}
+	st := &state.State{}
+	if err := st.Set("pacman", []string{"neovim", "npm"}); err != nil {
+		t.Fatal(err)
+	}
+	report, err := p.Plan(cfg, st)
+	if err != nil {
+		t.Fatalf("Plan: %v", err)
+	}
+
+	applyF := runner.NewFake()
+	applyF.Respond = func(name string, args []string) (string, string, int, error) {
+		if name != "pacman" {
+			return "", "", 0, nil
+		}
+		switch {
+		case len(args) == 1 && args[0] == "-Qdtq":
+			return "", "", 1, runner.NewExitError(1, "exit status 1")
+		case len(args) == 1 && args[0] == "-Qq":
+			return "neovim\nnpm\n", "", 0, nil
+		case len(args) == 2 && args[0] == "-Qi":
+			return "Name            : npm\nRequired By     : neovim\n", "", 0, nil
+		}
+		return "", "", 0, nil
+	}
+	if err := p.Apply(cfg, st, report, applyF.Runner, silentUI()); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	for _, c := range applyF.Calls {
+		if len(c.Args) > 0 && c.Args[0] == "-Rns" {
+			t.Fatalf("hard-required package must not be removed: %+v", c)
+		}
+	}
+}

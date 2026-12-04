@@ -193,6 +193,14 @@ func (p *Pacman) Apply(cfg *config.Config, st *state.State, report plugin.Report
 				return err
 			}
 		}
+
+		// Pacman does not consider a package that is only an optional
+		// dependency to be an orphan, so the prune above can leave a planned
+		// removal installed (and demoted) indefinitely. Remove those
+		// leftovers explicitly unless a remaining package hard-requires them.
+		if err := removePlannedLeftovers(r, d.Remove, u); err != nil {
+			return err
+		}
 	}
 
 	if len(d.Add) > 0 {
@@ -301,6 +309,73 @@ func splitInstallAndDependencyInstalled(adds []string, installed map[string]stru
 func (p *Pacman) PersistState(cfg *config.Config, st *state.State) error {
 	declared := dedupAndFilter(cfg.Pacman.Packages, cfg.Pacman.Ignored)
 	return st.Set(p.Name(), declared)
+}
+
+// removePlannedLeftovers removes packages that were planned for removal but
+// survived the orphan prune. It leaves anything a remaining package
+// hard-requires, including when dependents cannot be determined.
+func removePlannedLeftovers(r *runner.Runner, planned []string, u *ui.UI) error {
+	if len(planned) == 0 {
+		return nil
+	}
+	installed, err := probeInstalled(r)
+	if err != nil {
+		return fmt.Errorf("probe installed packages: %w", err)
+	}
+	var removable []string
+	for _, name := range planned {
+		if _, ok := installed[name]; !ok {
+			continue
+		}
+		required, ok, err := hardRequiredBy(r, name)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			u.Warn("pacman: leaving %s installed (could not determine dependents)", name)
+			continue
+		}
+		if required != "" {
+			u.Warn("pacman: leaving %s installed (required by %s)", name, required)
+			continue
+		}
+		removable = append(removable, name)
+	}
+	if len(removable) == 0 {
+		return nil
+	}
+	u.Step("pacman: removing %d leftover package(s)", len(removable))
+	args := append([]string{"-Rns", "--noconfirm"}, removable...)
+	if _, err := r.Run(runner.Spec{Name: "pacman", Args: args, Sudo: true}); err != nil {
+		return fmt.Errorf("pacman -Rns leftovers: %w", err)
+	}
+	return nil
+}
+
+// hardRequiredBy returns the packages that hard-depend on name. Optional
+// dependents do not block removal. The bool is false when the field cannot be
+// read, so callers can leave the package installed.
+func hardRequiredBy(r *runner.Runner, name string) (required string, ok bool, err error) {
+	res, err := r.Run(runner.Spec{
+		Name: "pacman", Args: []string{"-Qi", name}, Sudo: true,
+		CaptureOutput: true,
+		Env:           map[string]string{"LC_ALL": "C"},
+	})
+	if err != nil {
+		return "", false, fmt.Errorf("pacman -Qi %s: %w", name, err)
+	}
+	for _, line := range strings.Split(res.Stdout, "\n") {
+		key, value, found := strings.Cut(line, ":")
+		if !found || strings.TrimSpace(key) != "Required By" {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if value == "" || value == "None" {
+			return "", true, nil
+		}
+		return value, true, nil
+	}
+	return "", false, nil
 }
 
 // captureOrphans returns the current set of orphan packages on the system.
