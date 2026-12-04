@@ -1,11 +1,13 @@
 package apply
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"github.com/charmbracelet/bubbles/key"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
 
 	"github.com/0xGurg/bigkis/internal/plugin"
 )
@@ -36,6 +38,20 @@ func newTestReviewSelective() *applyReviewModel {
 	}
 	r := NewApplyReview("/etc/bigkis/system.toml", plans, false, true, true)
 	return r.applyReviewModel
+}
+
+func deliverApplyCmd(m *applyReviewModel, cmd tea.Cmd) {
+	if cmd == nil {
+		return
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, child := range batch {
+			deliverApplyCmd(m, child)
+		}
+		return
+	}
+	m.Update(msg)
 }
 
 // ──────────────────────────────────────────────
@@ -113,6 +129,202 @@ func TestApplyReview_ViewShowsChanges(t *testing.T) {
 	}
 }
 
+func TestApplyReview_DetailFocusAndScroll(t *testing.T) {
+	m := newTestReview()
+	m.width, m.height = 100, 30
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if !m.detailFocused {
+		t.Fatal("tab should focus read-only detail")
+	}
+	m.viewport.SetContent(strings.Repeat("detail\n", 50))
+	before := m.viewport.YOffset
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.viewport.YOffset <= before {
+		t.Fatal("focused detail should scroll with down")
+	}
+}
+
+func TestApplyReview_FilterFromDetailFocus(t *testing.T) {
+	m := newTestReview()
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	if !m.list.SettingFilter() {
+		t.Fatal("slash should enter plugin filtering from detail focus")
+	}
+}
+
+func TestApplyReview_HeightResizePreservesScroll(t *testing.T) {
+	m := newTestReview()
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.viewport.SetContent(strings.Repeat("detail\n", 80))
+	m.viewport.GotoBottom()
+	before := m.viewport.YOffset
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	if m.viewport.YOffset != before {
+		t.Fatalf("height-only resize changed scroll: before=%d after=%d", before, m.viewport.YOffset)
+	}
+}
+
+func TestApplyReview_EmptySelectivePlanRenders(t *testing.T) {
+	m := NewApplyReview("/etc/bigkis/system.toml", nil, false, true, true).applyReviewModel
+	m.width, m.height = 80, 24
+	if got := m.View(); got == "" {
+		t.Fatal("empty selective plan should render without panic")
+	}
+}
+
+func TestApplyReview_SparseSelectivePanePads(t *testing.T) {
+	m := NewApplyReview("/etc/bigkis/system.toml", []PluginPlan{{Name: "pacman", InSync: true}}, false, false, true).applyReviewModel
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	if got, want := len(strings.Split(m.selectiveRightView(), "\n")), m.opList.Height(); got != want {
+		t.Fatalf("sparse right pane has %d lines, want %d", got, want)
+	}
+}
+
+func TestApplyReview_EnterWorksFromLeftPane(t *testing.T) {
+	m := NewApplyReview("/etc/bigkis/system.toml", []PluginPlan{{Name: "pacman", Report: plugin.Report{Operations: []plugin.Operation{{Kind: plugin.OpAdd, Target: "vim"}}}}}, false, false, true).applyReviewModel
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	model, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !model.(*applyReviewModel).Confirmed() {
+		t.Fatal("Enter should proceed from the left pane")
+	}
+}
+
+func TestApplyReview_CompactWidthsStayBounded(t *testing.T) {
+	for _, width := range []int{68, 70, 72} {
+		m := newTestReview()
+		m.Update(tea.WindowSizeMsg{Width: width, Height: 24})
+		if lines := strings.Split(m.View(), "\n"); len(lines) > 24 {
+			t.Fatalf("%dx24 rendered %d lines", width, len(lines))
+		}
+	}
+}
+
+func TestApplyReview_LongUpgradeLabelUsesPaneWidth(t *testing.T) {
+	m := NewApplyReview("/etc/bigkis/system.toml", []PluginPlan{{Name: "pacman", Upgrades: plugin.UpgradeReport{Operations: []plugin.Operation{{Kind: plugin.OpUpdate, Target: strings.Repeat("upgrade-", 20)}}}}}, false, true, true).applyReviewModel
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	for _, line := range strings.Split(m.selectiveRightView(), "\n") {
+		if lipgloss.Width(line) > m.opList.Width() {
+			t.Fatalf("upgrade row width %d exceeds pane width %d", lipgloss.Width(line), m.opList.Width())
+		}
+	}
+}
+
+func TestApplyReview_EnterHintMatchesEmptyStates(t *testing.T) {
+	upgrades := []plugin.Operation{{Kind: plugin.OpUpdate, Target: "linux"}}
+	withUpgrades := NewApplyReview("/etc/bigkis/system.toml", []PluginPlan{{Name: "pacman", Upgrades: plugin.UpgradeReport{Operations: upgrades}}}, false, true, true).applyReviewModel
+	withUpgrades.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	if !strings.Contains(withUpgrades.View(), "confirm upgrades") {
+		t.Fatal("upgrade-only review should advertise confirm upgrades")
+	}
+	model, _ := withUpgrades.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !model.(*applyReviewModel).Confirmed() {
+		t.Fatal("Enter should confirm pending upgrades")
+	}
+
+	empty := NewApplyReview("/etc/bigkis/system.toml", nil, false, false, true).applyReviewModel
+	empty.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	if !strings.Contains(empty.View(), "no changes") {
+		t.Fatal("empty review should advertise that there are no changes")
+	}
+	model, _ = empty.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if model.(*applyReviewModel).Confirmed() {
+		t.Fatal("empty review must not confirm")
+	}
+}
+
+func TestApplyReview_DryRunChipSurvivesZeroSelection(t *testing.T) {
+	m := NewApplyReview("/etc/bigkis/system.toml", []PluginPlan{{Name: "pacman", Upgrades: plugin.UpgradeReport{Operations: []plugin.Operation{{Kind: plugin.OpUpdate, Target: "linux"}}}}}, true, true, true).applyReviewModel
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	v := m.View()
+	if !strings.Contains(v, "dry-run") || !strings.Contains(v, "0/0 selected") {
+		t.Fatalf("dry-run indication was lost:\n%s", v)
+	}
+}
+
+func TestApplyReview_HeightBounds(t *testing.T) {
+	for _, size := range []struct{ width, height int }{{40, 15}, {60, 16}, {80, 12}, {120, 11}} {
+		m := newTestReview()
+		m.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
+		if got := len(strings.Split(m.View(), "\n")); got > size.height {
+			t.Fatalf("%dx%d rendered %d rows", size.width, size.height, got)
+		}
+	}
+}
+
+func TestApplyReview_SelectedCountAndDestructiveGroup(t *testing.T) {
+	m := newTestReviewSelective()
+	m.width, m.height = 100, 30
+	v := m.View()
+	if !strings.Contains(v, "2/2 selected") {
+		t.Fatalf("review should show selection summary:\n%s", v)
+	}
+	plain := NewApplyReview("/etc/bigkis/system.toml", []PluginPlan{{
+		Name: "pacman", Report: plugin.Report{Operations: []plugin.Operation{
+			{Kind: plugin.OpRemove, Target: "nano"},
+		}},
+	}}, false, false, false).applyReviewModel
+	plain.width, plain.height = 100, 30
+	if !strings.Contains(plain.View(), "destructive") {
+		t.Fatalf("review should label removals destructive:\n%s", plain.View())
+	}
+}
+
+func TestApplyReview_UpgradesRemainSeparateFromSelection(t *testing.T) {
+	m := NewApplyReview("/etc/bigkis/system.toml", []PluginPlan{{
+		Name: "pacman",
+		Report: plugin.Report{Operations: []plugin.Operation{
+			{Kind: plugin.OpAdd, Target: "vim"},
+		}},
+		Upgrades: plugin.UpgradeReport{Operations: []plugin.Operation{
+			{Kind: plugin.OpUpdate, Target: "linux"},
+		}},
+	}}, false, true, true).applyReviewModel
+	m.width, m.height = 80, 24
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	m.checkedOps[0] = map[string]bool{opKey(m.plans[0].Report.Operations[0]): false}
+	m.focusRight = true
+	if m.hasAnyChecked() || !strings.Contains(m.View(), "upgrades will run") {
+		t.Fatalf("unchecked drift should be distinct from upgrades:\n%s", m.View())
+	}
+	model, _ := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !model.(*applyReviewModel).Confirmed() {
+		t.Fatal("upgrades should remain confirmable when drift is unchecked")
+	}
+}
+
+func TestApplyReview_UpgradeOnlyHasNoSelectableCount(t *testing.T) {
+	m := NewApplyReview("/etc/bigkis/system.toml", []PluginPlan{{
+		Name: "pacman", InSync: true,
+		Upgrades: plugin.UpgradeReport{Operations: []plugin.Operation{
+			{Kind: plugin.OpUpdate, Target: "linux"},
+		}},
+	}}, false, true, true).applyReviewModel
+	m.width, m.height = 80, 24
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	if m.hasAnyChecked() || !strings.Contains(m.View(), "0/0 selected") {
+		t.Fatalf("upgrade-only plan should have no selectable changes:\n%s", m.View())
+	}
+}
+
+func TestApplyReview_LongOperationsFitSmallTerminals(t *testing.T) {
+	m := NewApplyReview("/etc/bigkis/system.toml", []PluginPlan{{
+		Name: "pacman", Report: plugin.Report{Operations: []plugin.Operation{
+			{Kind: plugin.OpAdd, Target: strings.Repeat("very-long-package-name-", 6)},
+			{Kind: plugin.OpRemove, Target: strings.Repeat("old-package-", 8)},
+		}},
+	}}, false, false, false).applyReviewModel
+	for _, size := range []struct{ width, height int }{{40, 20}, {60, 24}} {
+		m.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
+		for _, line := range strings.Split(m.View(), "\n") {
+			if lipgloss.Width(line) > size.width {
+				t.Fatalf("%dx%d rendered %d columns: %q", size.width, size.height,
+					lipgloss.Width(line), line)
+			}
+		}
+	}
+}
+
 func TestApplyReview_ListNavigationUpdatesViewport(t *testing.T) {
 	m := newTestReview()
 	m.width = 100
@@ -174,6 +386,7 @@ func TestApplyReview_EmptyPlans(t *testing.T) {
 	// View should not crash
 	mm.width = 100
 	mm.height = 30
+	mm.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
 	v := mm.View()
 	if !strings.Contains(v, "Apply Review") {
 		t.Errorf("empty View() should still show header; got:\n%s", v)
@@ -210,6 +423,131 @@ func TestApplyReview_CtrlCQuits(t *testing.T) {
 	}
 	if !mm.cancelled {
 		t.Error("expected cancelled after ctrl+c")
+	}
+}
+
+func TestApplyReview_FilterOwnsConfirmKey(t *testing.T) {
+	m := newTestReview()
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	deliverApplyCmd(m, cmd)
+	if !m.list.SettingFilter() {
+		t.Fatal("expected filter mode after /")
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	deliverApplyCmd(m, cmd)
+	if m.done || m.confirmed || m.cancelled {
+		t.Fatalf("filter input triggered confirmation: done=%v confirmed=%v cancelled=%v",
+			m.done, m.confirmed, m.cancelled)
+	}
+}
+
+func TestApplyReview_CtrlCInFilterCancels(t *testing.T) {
+	m := newTestReview()
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	if !m.list.SettingFilter() {
+		t.Fatal("expected filter mode after /")
+	}
+	model, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	mm := model.(*applyReviewModel)
+	if cmd == nil || !mm.Cancelled() || mm.Confirmed() {
+		t.Fatalf("ctrl+c in filter mode should cancel only: cmd=%v cancelled=%v confirmed=%v",
+			cmd != nil, mm.Cancelled(), mm.Confirmed())
+	}
+}
+
+func TestApplyReview_FilterNoMatchClearsPanes(t *testing.T) {
+	m := newTestReviewSelective()
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	deliverApplyCmd(m, cmd)
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	deliverApplyCmd(m, cmd)
+	if m.selectedPlanName() != "" || len(m.opItems) != 0 || strings.TrimSpace(m.viewport.View()) != "" {
+		t.Fatalf("no-match filter should clear panes: selected=%q ops=%d detail=%q",
+			m.selectedPlanName(), len(m.opItems), m.viewport.View())
+	}
+}
+
+func TestApplyReview_EscFilterThenScreen(t *testing.T) {
+	m := newTestReview()
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.done || m.Cancelled() || m.list.SettingFilter() {
+		t.Fatalf("first Esc should only clear filter: done=%v cancelled=%v filtering=%v",
+			m.done, m.Cancelled(), m.list.SettingFilter())
+	}
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if cmd == nil || !m.Cancelled() {
+		t.Fatal("second Esc should cancel the screen")
+	}
+}
+
+func TestApplyReview_EscAppliedFilterThenScreen(t *testing.T) {
+	m := newTestReview()
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !m.list.IsFiltered() {
+		t.Fatal("enter should apply the filter")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.done || m.Cancelled() || m.list.IsFiltered() {
+		t.Fatalf("first Esc should clear applied filter: done=%v cancelled=%v filtered=%v",
+			m.done, m.Cancelled(), m.list.IsFiltered())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if !m.Cancelled() {
+		t.Fatal("later Esc should cancel the screen")
+	}
+}
+
+func TestApplyReview_NoMatchEnterRestoresPanes(t *testing.T) {
+	m := newTestReviewSelective()
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	deliverApplyCmd(m, cmd)
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.selectedPlanName() != "pacman" || len(m.opItems) == 0 ||
+		!strings.Contains(m.viewport.View(), "vim") {
+		t.Fatalf("accepting no-match filter should restore default panes: selected=%q ops=%d detail=%q",
+			m.selectedPlanName(), len(m.opItems), m.viewport.View())
+	}
+}
+
+func TestApplyReview_OperationListFilteringDisabled(t *testing.T) {
+	m := newTestReviewSelective()
+	if m.opList.FilteringEnabled() {
+		t.Fatal("operation checkbox list must not own filtering")
+	}
+}
+
+func TestApplyReview_AsyncFilterTogglesOnlyVisiblePlan(t *testing.T) {
+	plans := []PluginPlan{
+		{Name: "pacman", Report: plugin.Report{Operations: []plugin.Operation{
+			{Kind: plugin.OpAdd, Target: "vim"},
+		}}},
+		{Name: "aur", Report: plugin.Report{Operations: []plugin.Operation{
+			{Kind: plugin.OpAdd, Target: "yay"},
+		}}},
+	}
+	m := NewApplyReview("/etc/bigkis/system.toml", plans, false, false, true).applyReviewModel
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	deliverApplyCmd(m, cmd)
+	for _, r := range "aur" {
+		_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		deliverApplyCmd(m, cmd)
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.selectedPlanName() != "aur" || len(m.opItems) != 1 ||
+		m.opItems[0].op.Target != "yay" {
+		t.Fatalf("async filter selected wrong plan: name=%q ops=%v", m.selectedPlanName(), m.opItems)
+	}
+	m.focusRight = true
+	m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	filtered := m.FilteredPlans()
+	if len(filtered) != 2 || len(filtered[0].Report.Operations) != 1 ||
+		len(filtered[1].Report.Operations) != 0 {
+		t.Fatalf("toggle changed wrong plan: %#v", filtered)
 	}
 }
 
@@ -287,17 +625,65 @@ func TestApplyReview_ViewShowsHelpBar(t *testing.T) {
 	m.height = 30
 
 	v := m.View()
-	// The confirm bar is always visible (no interactive confirmation mode in
-	// this read-only review), so the help bar is not rendered. Instead the
-	// confirm bar shows key hints.
 	if !strings.Contains(v, "y") {
 		t.Errorf("View() should contain 'y' hint; got:\n%s", v)
 	}
 	if !strings.Contains(v, "q") {
 		t.Errorf("View() should contain 'q' hint; got:\n%s", v)
 	}
-	if !strings.Contains(v, "proceed to apply changes?") {
-		t.Errorf("View() should contain confirm prompt; got:\n%s", v)
+	if !strings.Contains(v, "tab") || strings.Contains(v, "[N]") {
+		t.Errorf("View() should advertise detail and no inert N hint; got:\n%s", v)
+	}
+}
+
+func TestApplyReview_LongInformationalUpgradesFitSmallTerminals(t *testing.T) {
+	ops := make([]plugin.Operation, 30)
+	for i := range ops {
+		ops[i] = plugin.Operation{Kind: plugin.OpUpdate, Target: fmt.Sprintf("upgrade-%02d", i)}
+	}
+	m := NewApplyReview("/etc/bigkis/system.toml", []PluginPlan{{
+		Name: "pacman", InSync: true,
+		Upgrades: plugin.UpgradeReport{Operations: ops},
+	}}, false, true, true).applyReviewModel
+	for _, size := range []struct{ width, height int }{{80, 24}, {40, 20}} {
+		m.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
+		lines := strings.Split(m.View(), "\n")
+		if len(lines) > size.height {
+			t.Fatalf("%dx%d rendered %d lines", size.width, size.height, len(lines))
+		}
+		if !strings.Contains(m.selectiveRightView(), "upgrades (30)") ||
+			!strings.Contains(m.selectiveRightView(), "more") {
+			if !strings.Contains(m.View(), "upgrades (30)") || !strings.Contains(m.View(), "hidden") {
+				t.Fatalf("upgrade heading/overflow missing at %dx%d:\n%s", size.width, size.height, m.View())
+			}
+		}
+		for _, line := range lines {
+			if lipgloss.Width(line) > size.width {
+				t.Fatalf("%dx%d rendered %d columns: %q", size.width, size.height,
+					lipgloss.Width(line), line)
+			}
+		}
+	}
+}
+
+func TestApplyReview_UpgradeSummaryReservesFullOperationPane(t *testing.T) {
+	drift := make([]plugin.Operation, 30)
+	upgrades := make([]plugin.Operation, 30)
+	for i := range drift {
+		drift[i] = plugin.Operation{Kind: plugin.OpAdd, Target: fmt.Sprintf("declared-%02d", i)}
+		upgrades[i] = plugin.Operation{Kind: plugin.OpUpdate, Target: fmt.Sprintf("upgrade-%02d", i)}
+	}
+	m := NewApplyReview("/etc/bigkis/system.toml", []PluginPlan{{
+		Name: "pacman", Report: plugin.Report{Operations: drift},
+		Upgrades: plugin.UpgradeReport{Operations: upgrades},
+	}}, false, true, true).applyReviewModel
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	lines := strings.Split(m.View(), "\n")
+	if len(lines) > 24 {
+		t.Fatalf("full operation pane rendered %d lines", len(lines))
+	}
+	if !strings.Contains(m.rightPaneTitle(), "30 upgrades") || !strings.Contains(m.rightPaneTitle(), "hidden") {
+		t.Fatalf("upgrade summary/overflow missing:\n%s", m.View())
 	}
 }
 
@@ -604,23 +990,14 @@ func TestApplyReview_UpgradesInSelectiveMode(t *testing.T) {
 	mm.width = 100
 	mm.height = 30
 
-	// Check that opItems contains the upgrade with "↑" prefix
-	var foundTitle bool
-	for _, item := range mm.opItems {
-		title := item.Title()
-		if strings.Contains(title, "↑") && strings.Contains(title, "firefox") {
-			foundTitle = true
-			break
-		}
-	}
-	if !foundTitle {
-		t.Error("opItems should contain upgrade with '↑' prefix and 'firefox' in Title()")
+	if len(mm.opItems) != 0 {
+		t.Error("upgrade operations should not be selectable")
 	}
 
-	// Verify the rendered View also shows "↑" for upgrades
+	// Verify upgrades remain visible and described as a separate execution step.
 	v := mm.View()
-	if !strings.Contains(v, "↑") {
-		t.Errorf("selective View() should contain '↑' for upgrades; got:\n%s", v)
+	if !strings.Contains(v, "run separately") || !strings.Contains(v, "firefox") {
+		t.Errorf("selective view should explain separate upgrades; got:\n%s", v)
 	}
 }
 
@@ -655,5 +1032,28 @@ func TestApplyReview_FilteredPlansSubset(t *testing.T) {
 	// aur should still be in sync
 	if !fps[1].InSync {
 		t.Error("expected aur to be in sync")
+	}
+}
+
+func TestApplyReview_EmptySelectionExplainsNothingToSelect(t *testing.T) {
+	m := NewApplyReview("/etc/bigkis/system.toml", nil, false, false, true).applyReviewModel
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
+	model, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	mm := model.(*applyReviewModel)
+	if cmd != nil || mm.Confirmed() || mm.Cancelled() {
+		t.Fatalf("empty review Enter should be a no-op: cmd=%v confirmed=%v cancelled=%v",
+			cmd != nil, mm.Confirmed(), mm.Cancelled())
+	}
+	if !strings.Contains(mm.View(), "no selectable changes") {
+		t.Fatalf("empty review should explain there is nothing to select:\n%s", mm.View())
+	}
+}
+
+func TestApplyReview_FitHeightTiny(t *testing.T) {
+	for _, height := range []int{1, 2, 3} {
+		got := fitHeight("a\nb\nc\nd\ne", height)
+		if lines := strings.Split(got, "\n"); len(lines) > height {
+			t.Fatalf("height %d produced %d lines: %q", height, len(lines), got)
+		}
 	}
 }

@@ -27,6 +27,20 @@ func newTestDashboard() *statusDashboardModel {
 	return d.statusDashboardModel
 }
 
+func deliverStatusCmd(m *statusDashboardModel, cmd tea.Cmd) {
+	if cmd == nil {
+		return
+	}
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		for _, child := range batch {
+			deliverStatusCmd(m, child)
+		}
+		return
+	}
+	m.Update(msg)
+}
+
 // ──────────────────────────────────────────────
 // Quit / Cancel / Apply
 // ──────────────────────────────────────────────
@@ -79,6 +93,92 @@ func TestStatusDashboard_CtrlCQuits(t *testing.T) {
 	}
 	if !mm.cancelled {
 		t.Error("expected cancelled after ctrl+c")
+	}
+}
+
+func TestStatusDashboard_FilterOwnsScreenKeys(t *testing.T) {
+	m := newTestDashboard()
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	deliverStatusCmd(m, cmd)
+	if !m.list.SettingFilter() {
+		t.Fatal("expected filter mode after /")
+	}
+	for _, r := range []rune{'a', 'q'} {
+		_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+		deliverStatusCmd(m, cmd)
+	}
+	if m.done || m.applyRequested || m.Cancelled() {
+		t.Fatalf("filter input triggered screen action: done=%v apply=%v cancelled=%v",
+			m.done, m.applyRequested, m.Cancelled())
+	}
+}
+
+func TestStatusDashboard_CtrlCInFilterCancels(t *testing.T) {
+	m := newTestDashboard()
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	if !m.list.SettingFilter() {
+		t.Fatal("expected filter mode after /")
+	}
+	model, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil || !model.(*statusDashboardModel).Cancelled() {
+		t.Fatal("ctrl+c in filter mode should cancel the screen")
+	}
+}
+
+func TestStatusDashboard_FilterNoMatchClearsDetail(t *testing.T) {
+	m := newTestDashboard()
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	deliverStatusCmd(m, cmd)
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	deliverStatusCmd(m, cmd)
+	if m.selectedPluginName() != "" || strings.TrimSpace(m.viewport.View()) != "" {
+		t.Fatalf("no-match filter should clear detail: selected=%q detail=%q",
+			m.selectedPluginName(), m.viewport.View())
+	}
+}
+
+func TestStatusDashboard_EscFilterThenScreen(t *testing.T) {
+	m := newTestDashboard()
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.done || m.Cancelled() || m.list.SettingFilter() {
+		t.Fatalf("first Esc should only clear filter: done=%v cancelled=%v filtering=%v",
+			m.done, m.Cancelled(), m.list.SettingFilter())
+	}
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if cmd == nil || !m.Cancelled() {
+		t.Fatal("second Esc should cancel the screen")
+	}
+}
+
+func TestStatusDashboard_EscAppliedFilterThenScreen(t *testing.T) {
+	m := newTestDashboard()
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'a'}})
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if !m.list.IsFiltered() {
+		t.Fatal("enter should apply the filter")
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.done || m.Cancelled() || m.list.IsFiltered() {
+		t.Fatalf("first Esc should clear applied filter: done=%v cancelled=%v filtered=%v",
+			m.done, m.Cancelled(), m.list.IsFiltered())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if !m.Cancelled() {
+		t.Fatal("later Esc should cancel the screen")
+	}
+}
+
+func TestStatusDashboard_NoMatchEnterRestoresSelection(t *testing.T) {
+	m := newTestDashboard()
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	deliverStatusCmd(m, cmd)
+	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if m.selectedPluginName() != "pacman" || !strings.Contains(m.viewport.View(), "vim") {
+		t.Fatalf("accepting no-match filter should restore default detail: selected=%q detail=%q",
+			m.selectedPluginName(), m.viewport.View())
 	}
 }
 
@@ -136,6 +236,87 @@ func TestStatusDashboard_ViewShowsHelpBar(t *testing.T) {
 	}
 	if !strings.Contains(v, "quit") {
 		t.Errorf("View() should contain quit hint; got:\n%s", v)
+	}
+}
+
+func TestStatusDashboard_DetailFocusAndScroll(t *testing.T) {
+	m := newTestDashboard()
+	m.width, m.height = 100, 30
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	before := m.View()
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if !m.detailFocused {
+		t.Fatal("tab should focus detail")
+	}
+	if before == m.View() {
+		t.Fatal("tab should change the visible focus frame")
+	}
+	m.viewport.SetContent(strings.Repeat("detail\n", 50))
+	beforeOffset := m.viewport.YOffset
+	m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.viewport.YOffset <= beforeOffset {
+		t.Fatal("focused detail should scroll with down")
+	}
+}
+
+func TestStatusDashboard_FilterFromDetailFocus(t *testing.T) {
+	m := newTestDashboard()
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'/'}})
+	if !m.list.SettingFilter() {
+		t.Fatal("slash should enter plugin filtering from detail focus")
+	}
+}
+
+func TestStatusDashboard_HeightResizePreservesScroll(t *testing.T) {
+	m := newTestDashboard()
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	m.viewport.SetContent(strings.Repeat("detail\n", 80))
+	m.viewport.GotoBottom()
+	before := m.viewport.YOffset
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 24})
+	if m.viewport.YOffset != before {
+		t.Fatalf("height-only resize changed scroll: before=%d after=%d", before, m.viewport.YOffset)
+	}
+}
+
+func TestStatusDashboard_CompactWidthsStayBounded(t *testing.T) {
+	for _, width := range []int{68, 70, 72, 40} {
+		m := newTestDashboard()
+		m.Update(tea.WindowSizeMsg{Width: width, Height: 20})
+		if lines := strings.Split(m.View(), "\n"); len(lines) > 20 {
+			t.Fatalf("%dx20 rendered %d lines", width, len(lines))
+		}
+	}
+}
+
+func TestStatusDashboard_HeightBounds(t *testing.T) {
+	for _, size := range []struct{ width, height int }{{40, 15}, {60, 16}, {80, 12}, {120, 11}} {
+		m := newTestDashboard()
+		m.Update(tea.WindowSizeMsg{Width: size.width, Height: size.height})
+		if got := len(strings.Split(m.View(), "\n")); got > size.height {
+			t.Fatalf("%dx%d rendered %d rows", size.width, size.height, got)
+		}
+	}
+}
+
+func TestStatusDashboard_UnavailableSummary(t *testing.T) {
+	m := NewStatusDashboard("/etc/bigkis/system.toml", []PluginStatus{
+		{Name: "pacman", Available: false, Error: "not found"},
+	}).statusDashboardModel
+	m.width, m.height = 100, 30
+	view := m.View()
+	if !strings.Contains(view, "unavailable") || strings.Contains(view, "drift: in sync") ||
+		strings.Count(view, "1 unavailable") > 1 {
+		t.Fatalf("unavailable-only status should be concise and accurate:\n%s", view)
+	}
+}
+
+func TestStatusDashboard_SelectedSummary(t *testing.T) {
+	m := newTestDashboard()
+	m.width, m.height = 100, 30
+	if !strings.Contains(m.viewport.View(), "2 changes") {
+		t.Fatalf("selected detail should summarize operations:\n%s", m.viewport.View())
 	}
 }
 
@@ -439,5 +620,32 @@ func TestStatusDashboard_PromoteEntriesInViewport(t *testing.T) {
 	v := m.viewport.View()
 	if !strings.Contains(v, "Promotes (1)") || !strings.Contains(v, "go") {
 		t.Fatalf("viewport should show promotion; got:\n%s", v)
+	}
+}
+
+func TestStatusDashboard_EscDetailFocusReturnsToList(t *testing.T) {
+	m := newTestDashboard()
+	m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	if !m.detailFocused {
+		t.Fatal("tab should focus detail")
+	}
+	model, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	mm := model.(*statusDashboardModel)
+	if cmd != nil || mm.detailFocused || mm.Cancelled() {
+		t.Fatalf("Esc on focused detail should only blur: cmd=%v focused=%v cancelled=%v",
+			cmd != nil, mm.detailFocused, mm.Cancelled())
+	}
+	m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if !m.Cancelled() {
+		t.Fatal("Esc after blur should cancel")
+	}
+}
+
+func TestStatusDashboard_FitHeightTiny(t *testing.T) {
+	for _, height := range []int{1, 2, 3} {
+		got := fitStatusHeight("a\nb\nc\nd\ne", height)
+		if lines := strings.Split(got, "\n"); len(lines) > height {
+			t.Fatalf("height %d produced %d lines: %q", height, len(lines), got)
+		}
 	}
 }
